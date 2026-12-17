@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import random
 import re
 from abc import abstractmethod
@@ -8,12 +10,14 @@ from pathlib import Path
 from typing import Optional, Any
 from uuid import uuid4
 
+import pandas as pd
 import progressbar
 
 from src import BASE_DIR
 from src.base.dataset import cast_dgta
 from src.base.kafka_handler import SimpleKafkaProduceHandler
 from src.base.logging_config import get_logger
+from src.base.profiles import load_profile
 from src.base.setup_config import setup_config
 from src.base.utils import ReadWriteUtils, TimeUtils
 from src.test_runner.monitoring import BenchmarkMonitoring
@@ -30,12 +34,19 @@ from src.test_runner.plotting.plot_generator import (
     LatenciesBoxplotGenerator,
     EnteringProcessedPerTimePlotGenerator,
 )
-from src.test_runner.test_types import PRODUCE_TO_TOPIC
 
 LOGGER = get_logger("test_runner.test_types")
 DNS_DOMAIN = re.compile(
     r"(?=.{1,253}$)((?!-)[A-Za-z0-9-]{1,63}(?<!-)\.)+[A-Za-z]{2,63}"
 )
+
+
+class BenchmarkRunIncomplete(RuntimeError):
+    """The run failed an input accounting or pipeline drain check."""
+
+    def __init__(self, message: str, metadata: dict):
+        super().__init__(message)
+        self.metadata = metadata
 
 
 class BaseTest:
@@ -111,16 +122,28 @@ class BaseTest:
         self.test_run_directory.mkdir(parents=True)
         self.metadata.update(
             run_id=workload.run_id,
-            kafka_topic=PRODUCE_TO_TOPIC,
+            report_directory=str(self.test_run_directory),
+            profile=workload.profile.name,
+            target_label=os.getenv("BENCHMARK_TARGET_LABEL") or workload.profile.name,
+            kafka_topic=workload.profile.input_topic,
             dataset_path=str(workload.dataset_path),
             workload_seed=workload.seed,
+            dataset_sha256=workload.dataset_sha256,
             planned_messages=self.total_message_count,
         )
 
         producer = self.kafka_producer
-        with closing(BenchmarkMonitoring()) as monitoring:
+        with closing(BenchmarkMonitoring(workload.profile)) as monitoring:
             monitoring.check_schema()
-            producer.check_topic(PRODUCE_TO_TOPIC)
+            producer.check_topic(workload.profile.input_topic)
+            idle = monitoring.wait_for_idle()
+            self._save_observation(idle, prefix="preflight_")
+            if not idle.settled:
+                self._write_metadata_to_file()
+                raise BenchmarkRunIncomplete(
+                    f"The target never drained before input ({idle.reason}). See {self.test_run_directory / 'metadata.yml'}.",
+                    self.metadata,
+                )
             try:
                 self.execute()
             finally:
@@ -148,12 +171,9 @@ class BaseTest:
                 start,
                 workload.input_prefix,
                 producer.acknowledged,
+                idle.kafka,
             )
-            self.metadata.update(
-                observed_through=observation.until,
-                telemetry_settled=observation.settled,
-                complete=False,
-            )
+            self._save_observation(observation)
             self._write_metadata_to_file()
             self.metadata.update(
                 monitoring.export(
@@ -161,6 +181,8 @@ class BaseTest:
                     start,
                     observation.until,
                     workload.input_prefix,
+                    workload.input_ledger(),
+                    self.metadata["parameters"],
                 )
             )
 
@@ -171,6 +193,8 @@ class BaseTest:
             == producer.acknowledged
             and producer.acknowledged == producer.attempted
             and self.metadata["other_logserver_rows_in_window"] == 0
+            and self.metadata["ambiguous_matches"] == 0
+            and self.metadata["clock_order_errors"] == 0
         )
         self.metadata["complete"] = complete
         last_terminal = self.metadata["time_to_last_terminal_seconds"]
@@ -179,15 +203,48 @@ class BaseTest:
             if last_terminal is not None
             else None
         )
+        self.metadata["verified_drain_seconds"] = (
+            max(0, (observation.verified_at - acknowledged_at).total_seconds())
+            if observation.verified_at
+            else None
+        )
         self._write_metadata_to_file()
         self._generate_plots(test_identifier)
         self._generate_report(test_identifier)
         LOGGER.info("Results written to %s", self.test_run_directory)
         if not complete:
-            raise RuntimeError(
-                f"Benchmark did not reconcile delivery and outcomes on an isolated stack. "
-                f"See {self.test_run_directory / 'metadata.yml'}."
+            raise BenchmarkRunIncomplete(
+                f"Run incomplete ({observation.reason}): {producer.acknowledged}/{producer.attempted} acknowledged, "
+                f"{self.metadata['terminal']} terminal, {self.metadata['ambiguous_matches']} ambiguous, "
+                f"{self.metadata['other_logserver_rows_in_window']} unrelated, {self.metadata['clock_order_errors']} clock-order errors. "
+                f"See {self.test_run_directory / 'metadata.yml'}.",
+                self.metadata,
             )
+        return self.metadata
+
+    def _save_observation(self, observation, prefix=""):
+        self.metadata.update(
+            {
+                f"{prefix}observed_through": observation.until,
+                f"{prefix}telemetry_settled": observation.settled,
+                f"{prefix}drain_end_reason": observation.reason,
+                f"{prefix}verified_drained_at": observation.verified_at,
+                f"{prefix}kafka_raw_lag": (
+                    observation.kafka.raw_lag if observation.kafka else None
+                ),
+                f"{prefix}kafka_pending_topics": (
+                    list(observation.kafka.pending_topics)
+                    if observation.kafka
+                    else None
+                ),
+                f"{prefix}kafka_expired_offsets": (
+                    [list(entry) for entry in observation.kafka.expired_offsets]
+                    if observation.kafka
+                    else None
+                ),
+                "complete": False,
+            }
+        )
 
     @abstractmethod
     def _execute_core(self):
@@ -316,16 +373,18 @@ class BaseTest:
 
 
 class BenchmarkDatasetGenerator:
-    """Generate DNS records in the same JSON format as the HAMSTRING Zeek sensor."""
+    """Generate one seeded DNS workload and serialize it for the selected engine."""
 
     def __init__(self):
+        self.profile = load_profile()
         workload = setup_config()["workload"]
         self.dataset_path = (BASE_DIR / workload["dataset_path"]).resolve()
         self.seed = int(workload["seed"])
         self.random = random.Random(self.seed)
         self.run_id = uuid4().hex
         self.input_prefix = f"benchmark-{self.run_id}-"
-        self.sequence = 0
+        self.last_wire_timestamp = None
+        self.inputs = []
         domains = cast_dgta(self.dataset_path, 10000)["query"].sort().to_list()
         sample = self.random.sample(domains, min(2000, len(domains)))
         self.domains = [domain for domain in sample if DNS_DOMAIN.fullmatch(domain)][
@@ -333,6 +392,11 @@ class BenchmarkDatasetGenerator:
         ]
         if not self.domains:
             raise ValueError(f"No usable DNS domains found in {self.dataset_path}")
+
+    @property
+    def dataset_sha256(self) -> str:
+        with self.dataset_path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
 
     def generate_random_logline(
         self,
@@ -343,25 +407,63 @@ class BenchmarkDatasetGenerator:
         status = randomizer.choice(statuses or ("NOERROR", "NXDOMAIN"))
         record_type = randomizer.choice(record_types or ("AAAA",) * 6 + ("A",) * 10)
         response_ip = "2001:db8::1" if record_type == "AAAA" else "192.0.2.1"
-        self.sequence += 1
-        return json.dumps(
-            {
-                "uid": f"{self.input_prefix}{self.sequence}",
-                "ts": TimeUtils.now().strftime("%Y-%m-%dT%H:%M:%S"),
-                "src_ip": f"192.168.{randomizer.randint(0, 50)}.{randomizer.randint(1, 254)}",
-                "src_port": randomizer.randint(1024, 65535),
-                "dns_server_ip": "10.10.0.53",
-                "dns_server_port": 53,
-                "domain_name": self.get_random_domain(),
-                "record_type": record_type,
-                "response_ip": [response_ip] if status == "NOERROR" else [],
-                "status_code": status,
-                "status_code_id": 0 if status == "NOERROR" else 3,
-                "rejected": False,
-                "size": randomizer.randint(50, 255),
-            },
-            separators=(",", ":"),
-        )
+        src_ip = f"192.168.{randomizer.randint(0, 50)}.{randomizer.randint(1, 254)}"
+        src_port = randomizer.randint(1024, 65535)
+        domain = self.get_random_domain()
+        size = randomizer.randint(50, 255)
+        wire_time = TimeUtils.now()
+        sequence = len(self.inputs) + 1
+        if self.profile.legacy:
+            # Keep identical DNS events distinguishable without changing domains or IPs.
+            if (
+                self.last_wire_timestamp is not None
+                and wire_time <= self.last_wire_timestamp
+            ):
+                wire_time = self.last_wire_timestamp + timedelta(microseconds=1)
+            self.last_wire_timestamp = wire_time
+            response = (
+                response_ip
+                if status == "NOERROR"
+                else ("::" if record_type == "AAAA" else "0.0.0.0")
+            )
+            message = " ".join(
+                (
+                    wire_time.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    status,
+                    src_ip,
+                    "10.10.0.53",
+                    domain,
+                    record_type,
+                    response,
+                    f"{size}b",
+                )
+            )
+            input_id = hashlib.sha256(message.encode()).hexdigest()
+        else:
+            input_id = f"{self.input_prefix}{sequence}"
+            message = json.dumps(
+                {
+                    "uid": input_id,
+                    "ts": wire_time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "src_ip": src_ip,
+                    "src_port": src_port,
+                    "dns_server_ip": "10.10.0.53",
+                    "dns_server_port": 53,
+                    "domain_name": domain,
+                    "record_type": record_type,
+                    "response_ip": [response_ip] if status == "NOERROR" else [],
+                    "status_code": status,
+                    "status_code_id": 0 if status == "NOERROR" else 3,
+                    "rejected": False,
+                    "size": size,
+                },
+                separators=(",", ":"),
+            )
+        self.inputs.append((input_id, sequence, TimeUtils.now()))
+        return message
+
+    def input_ledger(self) -> pd.DataFrame:
+        return pd.DataFrame(self.inputs, columns=["input_id", "sequence", "sent_at"])
 
     def get_random_domain(self) -> str:
         return self.random.choice(self.domains)

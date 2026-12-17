@@ -171,9 +171,6 @@ class TestExecuteSingleInterval(unittest.TestCase):
         self.mock_logger = patcher.start()
         self.addCleanup(patcher.stop)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_successful(self):
         # Arrange
         test_interval_lengths_in_seconds = [3, 5, 1, 3, 2, 1]
@@ -187,6 +184,7 @@ class TestExecuteSingleInterval(unittest.TestCase):
             )
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 
@@ -233,9 +231,6 @@ class TestExecuteSingleInterval(unittest.TestCase):
 
         self.assertEqual(returned_value, 3)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_including_kafka_error(self):
         # Arrange
         test_interval_lengths_in_seconds = [3, 5, 1, 3, 2, 1]
@@ -249,6 +244,7 @@ class TestExecuteSingleInterval(unittest.TestCase):
             )
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 

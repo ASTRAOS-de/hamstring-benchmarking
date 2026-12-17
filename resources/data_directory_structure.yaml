@@ -17,7 +17,7 @@ latencies_boxplot:
     "Inspector": "latencies/inspector.csv"
     "Log Server": "latencies/logserver.csv"
     "Prefilter": "latencies/prefilter.csv"
-    "Last Terminal": "latencies/last_terminal.csv"
+    "Send to First Terminal": "latencies/send_to_first_terminal.csv"
 
 fill_levels_comparison:
   output_filename: "fill_levels_comparison.png"

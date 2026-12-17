@@ -1,9 +1,14 @@
 import argparse
+import json
+import os
 
+from src.base.profiles import PROFILE_NAMES
+from src.test_runner.test_types.base import BenchmarkRunIncomplete
 from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
 from src.test_runner.test_types.main import (
     BurstTest,
+    FixedRateTest,
     RampUpTest,
     MaximumThroughputTest,
     LongTermTest,
@@ -27,6 +32,8 @@ class BenchmarkTestRunner:
             description="Execute with given test parameters. "
             "By default, configuration file values are used."
         )
+        self.parser.add_argument("--profile", choices=PROFILE_NAMES, default=os.getenv("HAMSTRING_BENCHMARK_PROFILE", "hamstring-current"))
+        self.parser.add_argument("--summary-json", action="store_true", help=argparse.SUPPRESS)
         self.subparsers = self.parser.add_subparsers(
             dest="test_type",
             required=True,
@@ -37,11 +44,21 @@ class BenchmarkTestRunner:
         self.__add_long_term_parser()
         self.__add_maximum_throughput_parser()
         self.__add_ramp_up_parser()
+        self.__add_fixed_rate_parser()
 
     def run(self):
         """Parses arguments and executes the selected test function."""
         args = self.parser.parse_args()
-        args.func(args)
+        os.environ["HAMSTRING_BENCHMARK_PROFILE"] = args.profile
+        try:
+            result = args.func(args)
+        except BenchmarkRunIncomplete as error:
+            if args.summary_json:
+                print("BENCHMARK_RESULT=" + json.dumps(error.metadata, default=str), flush=True)
+            self.parser.exit(1, f"{error}\n")
+        if args.summary_json:
+            print("BENCHMARK_RESULT=" + json.dumps(result, default=str), flush=True)
+
 
     @staticmethod
     def _execute_burst_with_report(args):
@@ -57,7 +74,7 @@ class BenchmarkTestRunner:
             burst_rate_msg_per_sec=args.burst_data_rate,
             number_of_repetitions=args.number_of_repetitions,
         )
-        burst_test.execute_and_generate_report()
+        return burst_test.execute_and_generate_report()
 
     @staticmethod
     def _execute_long_term_with_report(args):
@@ -70,7 +87,7 @@ class BenchmarkTestRunner:
             full_length_in_minutes=args.length,
             messages_per_second=args.data_rate,
         )
-        long_term_test.execute_and_generate_report()
+        return long_term_test.execute_and_generate_report()
 
     @staticmethod
     def _execute_maximum_throughput_with_report(args):
@@ -83,7 +100,7 @@ class BenchmarkTestRunner:
             full_length_in_seconds=args.length,
             messages_per_second=args.data_rate,
         )
-        maximum_throughput_test.execute_and_generate_report()
+        return maximum_throughput_test.execute_and_generate_report()
 
     @staticmethod
     def _execute_ramp_up_with_report(args):
@@ -98,7 +115,16 @@ class BenchmarkTestRunner:
             messages_per_second_in_intervals=rates,
             interval_lengths_in_seconds=durations[0] if len(durations) == 1 else durations,
         )
-        ramp_up_test.execute_and_generate_report()
+        return ramp_up_test.execute_and_generate_report()
+
+    def __add_fixed_rate_parser(self):
+        parser = self.subparsers.add_parser("fixed_rate", help="Fixed-rate benchmark with a warmup period")
+        parser.add_argument("--data_rate", type=float, required=True)
+        parser.add_argument("--warmup-seconds", type=float, default=30)
+        parser.add_argument("--measurement-seconds", type=float, default=120)
+        parser.set_defaults(func=lambda args: FixedRateTest(
+            args.data_rate, args.warmup_seconds, args.measurement_seconds,
+        ).execute_and_generate_report())
 
     def __add_burst_parser(self):
         """Configures the argument parser for the burst test."""

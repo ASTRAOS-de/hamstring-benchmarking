@@ -28,9 +28,11 @@ WITH
         FROM server_log_terminal_events
         WHERE timestamp >= since AND timestamp <= until
             AND message_id IN (SELECT message_id FROM received)
+            AND ((stage = 'log_collection.collector' AND status = 'failed')
+                OR (stage = 'pipeline.alerter' AND status = 'processed'))
     ),
     outcomes AS (
-        SELECT message_id, min(event_at) AS first_at, max(event_at) AS last_at,
+        SELECT message_id, minOrNullIf(event_at, stage != 'pipeline.alerter') AS first_at, max(event_at) AS last_at,
             max(status = 'failed') AS rejected,
             max(stage = 'log_filtering.prefilter' AND status = 'benign') AS allowlisted,
             max(stage = 'data_analysis.detector') AS detector_processed,
@@ -40,7 +42,8 @@ WITH
         GROUP BY message_id
     )
 SELECT received.input_id AS input_id, toTimeZone(min(received.received_at), 'UTC') AS received_at,
-    toTimeZone(minOrNullIf(outcomes.first_at, outcomes.event_count > 0), 'UTC') AS first_terminal_at,
+    count() AS receipt_count, toUInt8(0) AS ambiguous,
+    toTimeZone(min(outcomes.first_at), 'UTC') AS first_terminal_at,
     toTimeZone(maxOrNullIf(outcomes.last_at, outcomes.event_count > 0), 'UTC') AS last_terminal_at,
     max(outcomes.rejected) AS rejected,
     max(outcomes.allowlisted) AS allowlisted,

@@ -9,16 +9,20 @@ LOGGER = get_logger()
 KAFKA_BROKERS = setup_config()["environment"]["kafka_brokers"]
 
 
+def kafka_bootstrap_servers() -> str:
+    brokers = ",".join(
+        f"{broker['hostname']}:{broker['port']}" for broker in KAFKA_BROKERS
+    )
+    return os.getenv("KAFKA_BOOTSTRAP_SERVERS", brokers)
+
+
 class SimpleKafkaProduceHandler:
     """Queue records asynchronously and count delivery acknowledgements."""
 
     def __init__(self):
-        brokers = ",".join(
-            f"{broker['hostname']}:{broker['port']}" for broker in KAFKA_BROKERS
-        )
         self.producer = Producer(
             {
-                "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", brokers),
+                "bootstrap.servers": kafka_bootstrap_servers(),
                 "enable.idempotence": True,
                 "allow.auto.create.topics": False,
                 "compression.type": "zstd",
@@ -34,7 +38,7 @@ class SimpleKafkaProduceHandler:
         metadata = self.producer.list_topics(topic=topic, timeout=10).topics.get(topic)
         if metadata is None or metadata.error or not metadata.partitions:
             raise RuntimeError(
-                f"Kafka input topic {topic!r} is unavailable. Check the HAMSTRING DNS sensor configuration."
+                f"Kafka input topic {topic!r} is unavailable. Check the target stack and benchmark profile."
             )
 
     def _on_delivery(self, error, _message) -> None:

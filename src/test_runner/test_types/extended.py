@@ -7,7 +7,6 @@ from src.base.logging_config import get_logger
 from src.test_runner.plotting.metadata_configuration import (
     MetadataConfiguration,
 )
-from src.test_runner.test_types import PRODUCE_TO_TOPIC
 from src.test_runner.test_types.base import BaseTest
 
 LOGGER = get_logger("test_runner.test_types")
@@ -112,7 +111,7 @@ class IntervalBasedTest(BaseTest):
         for _ in scheduled_messages(messages_per_second, length_in_seconds):
             try:
                 self.kafka_producer.produce(
-                    PRODUCE_TO_TOPIC,
+                    self.dataset_generator.profile.input_topic,
                     self.dataset_generator.generate_random_logline(),
                 )
 
@@ -254,7 +253,7 @@ class SingleIntervalTest(BaseTest):
         for _ in scheduled_messages(messages_per_second, full_length_in_minutes * 60):
             try:
                 self.kafka_producer.produce(
-                    PRODUCE_TO_TOPIC,
+                    self.dataset_generator.profile.input_topic,
                     self.dataset_generator.generate_random_logline(),
                 )
 

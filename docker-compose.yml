@@ -5,8 +5,13 @@ services:
       dockerfile: resources/Dockerfile
     network_mode: host
     environment:
-      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-hamstring}
+      - HAMSTRING_BENCHMARK_PROFILE
+      - BENCHMARK_TARGET_LABEL
+      - KAFKA_BOOTSTRAP_SERVERS
+      - CLICKHOUSE_HOST
+      - CLICKHOUSE_HTTP_PORT
+      - CLICKHOUSE_USER
+      - CLICKHOUSE_PASSWORD
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ../hamstring/data:/hamstring/data:ro

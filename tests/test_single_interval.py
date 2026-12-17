@@ -54,9 +54,6 @@ class TestExecuteCore(unittest.TestCase):
         self.mock_logger = patcher.start()
         self.addCleanup(patcher.stop)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_successful(self):
         # Arrange
         test_full_length_in_minutes = 5 / 60  # 5 seconds
@@ -79,6 +76,7 @@ class TestExecuteCore(unittest.TestCase):
             }
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 
@@ -118,9 +116,6 @@ class TestExecuteCore(unittest.TestCase):
 
         mock_schedule.assert_called_once_with(100, 5)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_including_kafka_error(self):
         # Arrange
         test_full_length_in_minutes = 5 / 60  # 5 seconds
@@ -143,6 +138,7 @@ class TestExecuteCore(unittest.TestCase):
             }
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 

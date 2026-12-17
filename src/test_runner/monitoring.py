@@ -1,4 +1,4 @@
-"""Read and export benchmark telemetry from the current HAMSTRING schema."""
+"""Reconcile benchmark inputs with outcomes and verify pipeline drain."""
 
 import os
 import time
@@ -8,20 +8,23 @@ from pathlib import Path
 
 import pandas as pd
 from clickhouse_connect import get_client
+from confluent_kafka import KafkaException
 
 from src import BASE_DIR
+from src.base.kafka_drain import TAIL_SECONDS, DrainSnapshot, KafkaDrain
+from src.base.profiles import BenchmarkProfile
 from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
 from src.base.utils import TimeUtils
 
 LOGGER = get_logger("test_runner.monitoring")
 SQL_DIR = BASE_DIR / "resources" / "sql"
-OUTCOMES_SQL = (SQL_DIR / "run_outcomes.sql").read_text().strip()
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 LATENCY_STAGES = {
     "logserver": ("server_log", "log_storage.logserver"),
     "collector": ("logline", "log_collection.collector"),
     "batch_handler": ("logline", "log_collection.batch_handler"),
+    "collector_batch_wait": ("buffer", "wait.collector_batch"),
     "prefilter": ("batch", "log_filtering.prefilter"),
     "inspector": ("batch", "data_inspection.inspector"),
     "detector": ("suspicious_batch", "data_analysis.detector"),
@@ -49,6 +52,9 @@ FILL_LEVELS = {
 class Observation:
     until: datetime
     settled: bool
+    reason: str
+    kafka: DrainSnapshot | None
+    verified_at: datetime | None = None
 
 
 def _timestamp_parameters(start: datetime, until: datetime) -> dict:
@@ -66,109 +72,220 @@ def _elapsed_seconds(end, start):
 
 
 class BenchmarkMonitoring:
-    def __init__(self):
+    def __init__(self, profile: BenchmarkProfile):
+        self.profile = profile
+        self.outcomes_sql = (
+            (
+                SQL_DIR
+                / ("heidgaf_outcomes.sql" if profile.legacy else "run_outcomes.sql")
+            )
+            .read_text()
+            .strip()
+        )
+        self.stage_sql = (
+            SQL_DIR
+            / (
+                "heidgaf_stage_latencies.sql"
+                if profile.legacy
+                else "stage_latencies.sql"
+            )
+        ).read_text()
+        self.fill_sql = (SQL_DIR / "fill_levels.sql").read_text()
+        self.buffer_sql = (SQL_DIR / "batch_wait.sql").read_text()
         monitoring = setup_config()["environment"]["monitoring"]
         server = monitoring["clickhouse_server"]
         self.poll_seconds = float(monitoring["poll_seconds"])
         self.quiet_seconds = float(monitoring["quiet_seconds"])
+        self.idle_seconds = float(monitoring["no_progress_seconds"])
         self.timeout_seconds = float(monitoring["drain_timeout_seconds"])
-        if not 0 < self.poll_seconds <= self.quiet_seconds < self.timeout_seconds:
+        tail_seconds = float(monitoring.get("kafka_tail_probe_seconds", TAIL_SECONDS))
+        if (
+            not 0
+            < self.poll_seconds
+            <= self.quiet_seconds
+            < self.idle_seconds
+            <= self.timeout_seconds
+        ):
             raise ValueError(
-                "Monitoring times must satisfy 0 < poll <= quiet < drain timeout"
+                "Monitoring times must satisfy 0 < poll <= quiet < no progress <= drain timeout"
+            )
+        if not 0 < tail_seconds <= self.poll_seconds:
+            raise ValueError(
+                "Kafka tail probe must be positive and no longer than the poll interval"
             )
         self.client = get_client(
             host=os.getenv("CLICKHOUSE_HOST", server["hostname"]),
             port=int(os.getenv("CLICKHOUSE_HTTP_PORT", server["http_port"])),
             database=server["database"],
             username=os.getenv("CLICKHOUSE_USER", "default"),
-            password=os.getenv("CLICKHOUSE_PASSWORD", "hamstring"),
+            password=os.getenv(
+                "CLICKHOUSE_PASSWORD", "" if profile.legacy else "hamstring"
+            ),
             connect_timeout=10,
             send_receive_timeout=30,
         )
+        try:
+            self.kafka = KafkaDrain(profile, tail_seconds)
+        except Exception:
+            self.client.close()
+            raise
 
     def close(self):
-        self.client.close()
+        try:
+            self.kafka.close()
+        finally:
+            self.client.close()
 
     def check_schema(self):
         """Check required columns and views before offering any traffic."""
-        params = dict(
-            _timestamp_parameters(TimeUtils.now(), TimeUtils.now()),
-            input_prefix="schema-check-",
-        )
-        self.client.query(f"SELECT count() FROM ({OUTCOMES_SQL})", parameters=params)
-        for name in ("stage_latencies", "fill_levels"):
-            sql = (SQL_DIR / f"{name}.sql").read_text()
+        now = TimeUtils.now()
+        params = dict(_timestamp_parameters(now, now), input_prefix="schema-check-")
+        for sql in (self.outcomes_sql, self.stage_sql, self.fill_sql, self.buffer_sql):
             self.client.query(f"SELECT * FROM ({sql}) LIMIT 0", parameters=params)
 
+    def wait_for_idle(self) -> Observation:
+        """Verify isolation even for the first scenario or a standalone run."""
+        return self._wait(None)
+
     def wait_for_outcomes(
-        self, start: datetime, input_prefix: str, acknowledged: int
+        self,
+        start: datetime,
+        input_prefix: str,
+        acknowledged: int,
+        baseline: DrainSnapshot | None = None,
     ) -> Observation:
-        """Wait for all acknowledged inputs to have a terminal event and for those events to settle."""
-        deadline = time.monotonic() + self.timeout_seconds
-        stable_since = time.monotonic()
+        if not acknowledged:
+            return Observation(TimeUtils.now(), False, "no_acknowledged_inputs", None)
+        return self._wait((start, input_prefix, acknowledged), baseline)
+
+    def _wait(
+        self,
+        cohort: tuple[datetime, str, int] | None,
+        baseline: DrainSnapshot | None = None,
+    ) -> Observation:
+        count_sql = f"""SELECT count(), countIf(first_terminal_at IS NOT NULL),
+            sum(terminal_event_count), max(last_terminal_at) FROM ({self.outcomes_sql})"""
+        started = last_progress = time.monotonic()
+        previous_expired = (
+            {
+                (topic, partition): count
+                for topic, partition, count in baseline.expired_offsets
+            }
+            if baseline is not None
+            else {}
+        )
         previous = None
-        sql = f"""SELECT count(), countIf(last_terminal_at IS NOT NULL),
-            sum(terminal_event_count), max(last_terminal_at) FROM ({OUTCOMES_SQL})"""
+        ready_since = None
         while True:
             until = TimeUtils.now()
-            params = dict(
-                _timestamp_parameters(start, until), input_prefix=input_prefix
-            )
-            progress = self.client.query(sql, parameters=params).result_rows[0]
-            now = time.monotonic()
-            if progress != previous:
-                stable_since = now
-                previous = progress
-                LOGGER.info(
-                    "Observed %s received and %s terminal of %s acknowledged inputs",
-                    *progress[:2],
-                    acknowledged,
-                )
-            received, terminal = progress[:2]
-            if not acknowledged:
-                return Observation(until, settled=False)
+            snapshot = None
+            try:
+                snapshot = self.kafka.snapshot()
+            except KafkaException as error:
+                LOGGER.warning("Kafka drain check unavailable: %s", error)
             if (
-                received == terminal == acknowledged
-                and now - stable_since >= self.quiet_seconds
+                cohort is not None
+                and snapshot is not None
+                and any(
+                    count > previous_expired.get((topic, partition), 0)
+                    for topic, partition, count in snapshot.expired_offsets
+                )
             ):
-                return Observation(until, settled=True)
-            if now >= deadline:
-                return Observation(until, settled=False)
-            time.sleep(min(self.poll_seconds, deadline - now))
+                return Observation(
+                    until, False, "kafka_offsets_expired_during_run", snapshot
+                )
+            counts = None
+            ready = snapshot is not None and snapshot.drained
+            if ready and cohort is not None:
+                start, input_prefix, acknowledged = cohort
+                params = dict(
+                    _timestamp_parameters(start, until), input_prefix=input_prefix
+                )
+                counts = self.client.query(count_sql, parameters=params).result_rows[0]
+                # Legacy counts cover the isolated time window. The final ledger join verifies identity.
+                ready = counts[0] >= acknowledged and counts[1] >= acknowledged
+            now = time.monotonic()
+            progress = (snapshot, counts)
+            if progress != previous:
+                previous = progress
+                last_progress = now
+                ready_since = None
+                if counts is not None:
+                    LOGGER.info(
+                        "Observed %s received and %s terminal of %s acknowledged inputs",
+                        *counts[:2],
+                        acknowledged,
+                    )
+                elif snapshot is not None and snapshot.pending_topics:
+                    LOGGER.info(
+                        "Waiting for Kafka data on %s",
+                        ", ".join(snapshot.pending_topics),
+                    )
+            if ready:
+                if ready_since is None:
+                    ready_since = now
+                    ready_at = TimeUtils.now()
+                if now - ready_since >= self.quiet_seconds:
+                    return Observation(until, True, "drained", snapshot, ready_at)
+            else:
+                ready_since = None
+            if now - started >= self.timeout_seconds:
+                return Observation(until, False, "drain_deadline", snapshot)
+            if now - last_progress >= self.idle_seconds:
+                return Observation(until, False, "no_drain_progress", snapshot)
+            time.sleep(min(self.poll_seconds, self.timeout_seconds - (now - started)))
 
     def export(
-        self, directory: Path, start: datetime, until: datetime, input_prefix: str
+        self,
+        directory: Path,
+        start: datetime,
+        until: datetime,
+        input_prefix: str,
+        inputs: pd.DataFrame,
+        scenario_parameters: dict | None = None,
     ) -> dict:
         params = _timestamp_parameters(start, until)
-        outcomes = self.client.query_df(
-            OUTCOMES_SQL + " ORDER BY received_at",
-            parameters=dict(params, input_prefix=input_prefix),
+        cohort = self.client.query_df(
+            self.outcomes_sql, parameters=dict(params, input_prefix=input_prefix)
         )
-        stages = self.client.query_df(
-            (SQL_DIR / "stage_latencies.sql").read_text(), parameters=params
+        stages = pd.concat(
+            [
+                self.client.query_df(self.stage_sql, parameters=params),
+                self.client.query_df(self.buffer_sql, parameters=params),
+            ],
+            ignore_index=True,
         )
-        fill = self.client.query_df(
-            (SQL_DIR / "fill_levels.sql").read_text(), parameters=params
-        )
-        unrelated = self.client.query(
-            """SELECT count() FROM server_logs
+        fill = self.client.query_df(self.fill_sql, parameters=params)
+        total_received = self.client.query(
+            """SELECT uniqExact(message_id) FROM server_logs
             WHERE timestamp_in >= fromUnixTimestamp64Micro({since_us:Int64})
-              AND timestamp_in <= fromUnixTimestamp64Micro({until_us:Int64})
-              AND NOT startsWith(JSONExtractString(message_text, 'uid'), {input_prefix:String})""",
-            parameters=dict(params, input_prefix=input_prefix),
+              AND timestamp_in <= fromUnixTimestamp64Micro({until_us:Int64})""",
+            parameters=params,
         ).result_rows[0][0]
+        # The input ledger is the source of truth. Include every offered input, including those never seen in ClickHouse.
+        outcomes = inputs.merge(
+            cohort, on="input_id", how="left", validate="one_to_one"
+        )
+        received = int(outcomes["received_at"].notna().sum())
+        unrelated = total_received - int(outcomes["receipt_count"].fillna(0).sum())
 
-        for column in ("received_at", "first_terminal_at", "last_terminal_at"):
+        for column in (
+            "sent_at",
+            "received_at",
+            "first_terminal_at",
+            "last_terminal_at",
+        ):
             outcomes[column] = pd.to_datetime(
                 outcomes[column], utc=True
             ).dt.tz_localize(None)
         for frame, column in ((stages, "time"), (fill, "timestamp")):
             frame[column] = pd.to_datetime(frame[column], utc=True).dt.tz_localize(None)
-        outcomes["first_terminal_us"] = (
-            outcomes["first_terminal_at"] - outcomes["received_at"]
-        ).dt.total_seconds() * 1_000_000
-        outcomes["last_terminal_us"] = (
-            outcomes["last_terminal_at"] - outcomes["received_at"]
+        for label in ("first", "last"):
+            outcomes[f"{label}_terminal_us"] = (
+                outcomes[f"{label}_terminal_at"] - outcomes["received_at"]
+            ).dt.total_seconds() * 1_000_000
+        outcomes["send_to_first_terminal_us"] = (
+            outcomes["first_terminal_at"] - outcomes["sent_at"]
         ).dt.total_seconds() * 1_000_000
         self._write_csv(directory, "outcomes.csv", outcomes)
         self._write_csv(directory, "stage_latencies.csv", stages)
@@ -176,7 +293,7 @@ class BenchmarkMonitoring:
             directory, "entering", outcomes["received_at"], "timestamp_in"
         )
         self._export_throughput(
-            directory, "processed", outcomes["last_terminal_at"], "timestamp"
+            directory, "processed", outcomes["first_terminal_at"], "timestamp"
         )
 
         stats = []
@@ -187,14 +304,17 @@ class BenchmarkMonitoring:
             ]
             self._write_csv(directory, f"latencies/{name}.csv", samples)
             stats.append(self._latency_stats(name, samples["value"]))
-        for label in ("first", "last"):
-            samples = outcomes[
-                [f"{label}_terminal_at", f"{label}_terminal_us"]
-            ].dropna()
+        endpoint_times = {
+            "first_terminal": "first_terminal_at",
+            "last_terminal": "last_terminal_at",
+            "send_to_first_terminal": "first_terminal_at",
+        }
+        for label, time_column in endpoint_times.items():
+            samples = outcomes[[time_column, f"{label}_us"]].dropna()
             samples.columns = ["time", "value"]
             samples = samples[samples["value"] >= 0].sort_values("time")
-            self._write_csv(directory, f"latencies/{label}_terminal.csv", samples)
-            stats.append(self._latency_stats(f"{label}_terminal", samples["value"]))
+            self._write_csv(directory, f"latencies/{label}.csv", samples)
+            stats.append(self._latency_stats(label, samples["value"]))
         self._write_csv(directory, "latency_summary.csv", pd.DataFrame(stats))
         for name, (stage, entry_type) in FILL_LEVELS.items():
             samples = fill.loc[
@@ -203,15 +323,22 @@ class BenchmarkMonitoring:
             ]
             self._write_csv(directory, f"log_volumes/{name}.csv", samples)
 
-        received = len(outcomes)
-        terminal = int(outcomes["last_terminal_at"].count())
-        elapsed = _elapsed_seconds(
-            outcomes["last_terminal_at"].max(), start.replace(tzinfo=None)
+        terminal = int(outcomes["first_terminal_at"].count())
+        clock_errors = int(
+            (
+                (outcomes["received_at"] < outcomes["sent_at"])
+                | (outcomes["first_terminal_at"] < outcomes["received_at"])
+            ).sum()
         )
-        return {
+        origin = start.replace(tzinfo=None)
+        elapsed = _elapsed_seconds(outcomes["last_terminal_at"].max(), origin)
+        summary = {
             "received": received,
             "terminal": terminal,
-            "without_terminal": received - terminal,
+            "without_terminal": len(inputs) - terminal,
+            "ambiguous_matches": int(outcomes["ambiguous"].sum()),
+            "clock_order_errors": clock_errors,
+            "terminal_coverage": terminal / len(inputs) if len(inputs) else None,
             "other_logserver_rows_in_window": unrelated,
             "time_to_last_terminal_seconds": elapsed,
             "terminal_loglines_per_second": (
@@ -219,9 +346,104 @@ class BenchmarkMonitoring:
             ),
             **{
                 name: int(outcomes[name].sum())
-                for name in ("rejected", "allowlisted", "detector_processed", "alerted")
+                for name in ("rejected", "allowlisted", "detector_processed")
             },
+            "alerted": None if self.profile.legacy else int(outcomes["alerted"].sum()),
         }
+        if scenario_parameters and "measurement_seconds" in scenario_parameters:
+            summary["steady_measurement"] = self._steady_measurement(
+                outcomes, origin, scenario_parameters
+            )
+        if scenario_parameters and scenario_parameters.get("burst_intervals"):
+            recovery = self._burst_recovery(
+                outcomes,
+                origin,
+                until.replace(tzinfo=None),
+                scenario_parameters,
+            )
+            self._write_csv(directory, "burst_recovery.csv", recovery)
+            recovered = recovery["seconds_to_baseline"].dropna()
+            summary["bursts_recovered"] = len(recovered)
+            summary["burst_recovery_max_seconds"] = (
+                float(recovered.max()) if len(recovered) else None
+            )
+        return summary
+
+    @staticmethod
+    def _steady_measurement(
+        outcomes: pd.DataFrame, start: datetime, parameters: dict
+    ) -> dict:
+        duration = parameters["measurement_seconds"]
+        opening = start + timedelta(seconds=parameters["warmup_seconds"])
+        closing = opening + timedelta(seconds=duration)
+        sent = outcomes["sent_at"]
+        terminal = outcomes["first_terminal_at"]
+        in_window = (sent >= opening) & (sent < closing)
+        offered = int(in_window.sum())
+        completed = int(((terminal >= opening) & (terminal < closing)).sum())
+        opening_backlog = int(
+            ((sent < opening) & (terminal.isna() | (terminal >= opening))).sum()
+        )
+        closing_backlog = int(
+            ((sent < closing) & (terminal.isna() | (terminal >= closing))).sum()
+        )
+        durations = outcomes.loc[in_window, "send_to_first_terminal_us"].dropna()
+        durations = durations[durations >= 0]
+        return {
+            "offered_loglines_per_second": offered / duration,
+            "completed_loglines_per_second": completed / duration,
+            "opening_backlog": opening_backlog,
+            "closing_backlog": closing_backlog,
+            "backlog_growth": closing_backlog - opening_backlog,
+            "latency_samples": len(durations),
+            "p95_send_to_first_terminal_seconds": (
+                float(durations.quantile(0.95)) / 1_000_000 if len(durations) else None
+            ),
+        }
+
+    @staticmethod
+    def _burst_recovery(
+        outcomes: pd.DataFrame, start: datetime, until: datetime, parameters: dict
+    ) -> pd.DataFrame:
+        offered = outcomes["sent_at"].value_counts()
+        first_terminal = outcomes["first_terminal_at"]
+        finished = first_terminal[first_terminal >= outcomes["sent_at"]].value_counts()
+        backlog = offered.subtract(finished, fill_value=0).sort_index().cumsum()
+        lengths = parameters["interval_lengths_in_seconds"]
+        indices = parameters["burst_intervals"]
+        openings = [
+            start + timedelta(seconds=sum(lengths[:index])) for index in indices
+        ]
+        results = []
+        for number, (index, opening) in enumerate(zip(indices, openings), start=1):
+            ending = opening + timedelta(seconds=lengths[index])
+            cutoff = min(until, openings[number]) if number < len(openings) else until
+            before = backlog[backlog.index < opening]
+            baseline = int(before.iloc[-1]) if not before.empty else 0
+            at_end = backlog[backlog.index <= ending]
+            ending_backlog = int(at_end.iloc[-1]) if not at_end.empty else 0
+            recovery = backlog[
+                (backlog.index > ending)
+                & (backlog.index <= cutoff)
+                & (backlog <= baseline)
+            ]
+            seconds = None
+            if cutoff >= ending:
+                if ending_backlog <= baseline:
+                    seconds = 0.0
+                elif not recovery.empty:
+                    seconds = (recovery.index[0] - ending).total_seconds()
+            results.append(
+                {
+                    "burst": number,
+                    "burst_end": ending,
+                    "observed_through": cutoff,
+                    "pre_burst_backlog": baseline,
+                    "backlog_at_burst_end": ending_backlog,
+                    "seconds_to_baseline": seconds,
+                }
+            )
+        return pd.DataFrame(results)
 
     @staticmethod
     def _latency_stats(name: str, samples: pd.Series) -> dict:
