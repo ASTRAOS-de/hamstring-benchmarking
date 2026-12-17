@@ -19,6 +19,7 @@ tests:
 
   maximum_throughput:
     length: 60  # seconds
+    data_rate: 10000  # target msg/s
 
   long_term:
     data_rate: 15  # msg/s
@@ -40,10 +41,19 @@ environment:
       port: 8099
   kafka_topics:
     pipeline:
-      logserver_in: "pipeline-logserver_in"
+      logserver_in: "hamstring_input-dns"
   monitoring:
     clickhouse_server:
-      hostname: clickhouse-server
+      hostname: 127.0.0.1
+      http_port: 8123
+      database: default
+    poll_seconds: 5
+    quiet_seconds: 40  # longer than the default 30s collector batch timeout
+    drain_timeout_seconds: 300
+
+workload:
+  dataset_path: ../hamstring/data/dgta/dgta-benchmark.parquet
+  seed: 1
 
 logging:
   base:
@@ -62,3 +72,5 @@ remote_execution:
   enabled: false
   host: "benchmark-vm" # Example: user@192.168.1.100
   key_path: "~/.ssh/id_ed25519"
+  repo_path: /opt/hamstring-benchmarking
+  python: .venv/bin/python

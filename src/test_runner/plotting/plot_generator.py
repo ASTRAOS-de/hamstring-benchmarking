@@ -41,6 +41,7 @@ class PlotGenerator:
         output_filepath.parent.mkdir(parents=True, exist_ok=True)
 
         plt.savefig(output_filepath, dpi=300, bbox_inches="tight")
+        plt.close()
         LOGGER.info(f"File saved at {output_filepath}")
 
     def _get_start_time(self) -> datetime.datetime:
@@ -618,7 +619,8 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
 
         df_check = pd.read_csv(duration_check_file)
         if df_check.empty:
-            LOGGER.warning("Data file for duration check is empty.")
+            plt.gca().text(0.5, 0.5, "No inputs observed", ha="center", transform=plt.gca().transAxes)
+            self.save_to_file()
             return
 
         time_col_check = self._get_time_column_name(df_check, str(duration_check_file))
@@ -774,9 +776,9 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
         Returns:
             pd.Series: Series with time values in the appropriate unit.
         """
-        time_diff_seconds = (
-                timestamps - start_time.replace(tzinfo=None)
-        ).dt.total_seconds()
+        frequency = EnteringProcessedPerTimePlotGenerator._get_floor_frequency(bucket_unit)
+        start_bucket = pd.Timestamp(start_time.replace(tzinfo=None)).floor(frequency)
+        time_diff_seconds = (timestamps - start_bucket).dt.total_seconds()
 
         match bucket_unit:
             case "second":
@@ -902,6 +904,10 @@ class LatenciesBoxplotGenerator(PlotGenerator):
                 )
                 vals = df["value"]
 
+            vals = vals[vals > 0]
+            if vals.empty:
+                continue
+
             current_max = vals.max()
             if current_max > max_val_us:
                 max_val_us = current_max
@@ -920,13 +926,16 @@ class LatenciesBoxplotGenerator(PlotGenerator):
         self.save_to_file()
 
     def __plot_core(self, data: list, labels: list):
+        if not data:
+            plt.gca().text(0.5, 0.5, "No latency samples", ha="center", transform=plt.gca().transAxes)
+            return
         boxplot_style = self._get_boxplot_style()
 
         plt.yscale("log")
         plt.tight_layout()
         plt.boxplot(
             data,
-            labels=labels,
+            tick_labels=labels,
             vert=True,
             patch_artist=False,  # no filled boxes
             boxprops=boxplot_style.get("boxprops"),
@@ -935,6 +944,7 @@ class LatenciesBoxplotGenerator(PlotGenerator):
             medianprops=boxplot_style.get("medianprops"),
             flierprops=boxplot_style.get("flierprops"),
         )
+        plt.xticks(rotation=20, ha="right")
 
     @staticmethod
     def _get_y_label(unit: str):

@@ -1,5 +1,7 @@
 import re
+import shlex
 import subprocess
+import sys
 
 from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
@@ -58,23 +60,28 @@ class BenchmarkController:
         remote_config = CONFIG.get("remote_execution", {})
         is_remote_execution = remote_config.get("enabled", False)
 
-        cmd = []
-
+        runner_args = [
+            "-m",
+            "src.test_runner.benchmark_test_runner",
+            test_name,
+            *arguments,
+        ]
         if is_remote_execution:
-            LOGGER.info(f"Running test '{test_name}' on remote host {remote_config['host']}")
-            cmd.extend([
+            LOGGER.info(
+                "Running test %r on remote host %s", test_name, remote_config["host"]
+            )
+            remote_cmd = shlex.join(
+                [remote_config.get("python", "python3"), *runner_args]
+            )
+            cmd = [
                 "ssh",
                 "-i",
                 remote_config["key_path"],
                 remote_config["host"],
-            ])
-
-        cmd.extend([
-            "python",
-            "src/test_runner/benchmark_test_runner.py",
-            test_name,
-            *arguments,
-        ])
+                f"cd {shlex.quote(remote_config['repo_path'])} && {remote_cmd}",
+            ]
+        else:
+            cmd = [sys.executable, *runner_args]
 
         LOGGER.debug(f"Executing command: {' '.join(cmd)}")
         subprocess.run(cmd).check_returncode()
@@ -172,7 +179,12 @@ class BenchmarkController:
         except ValueError as err:
             raise ValueError(f"Wrong argument type: {err}")
 
-        return ["--length", str(length)]  # arguments
+        return [
+            "--length",
+            str(length),
+            "--data_rate",
+            str(self.test_parameters["data_rate"]),
+        ]
 
     def __handle_long_term(self) -> list[str]:
         """Parses and validates long-term test parameters.

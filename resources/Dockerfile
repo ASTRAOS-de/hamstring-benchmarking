@@ -1,17 +1,12 @@
-# Benchmark Test Runner
 FROM python:3.11-slim-bookworm
 
-ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
+WORKDIR /app
 
-WORKDIR /usr/src/app
-
-COPY requirements.txt ./requirements.txt
-
-RUN pip --disable-pip-version-check install --no-cache-dir --no-compile -r requirements.txt
-
+COPY pyproject.toml README.md ./
 COPY src ./src
-COPY data ./data
+COPY config.yaml ./config.yaml
+COPY resources ./resources
+RUN pip --disable-pip-version-check install --no-cache-dir .
 
-RUN rm -rf /root/.cache
-
-CMD ["tail", "-f", "/dev/null"]
+CMD ["python", "-m", "src.controller.benchmark_controller"]

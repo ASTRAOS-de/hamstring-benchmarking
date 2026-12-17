@@ -20,6 +20,7 @@ from src.test_runner.plotting.metadata_configuration import (
     MetadataConfiguration,
     RampUpMetadata,
 )
+from src.test_runner.plotting.metadata_information import SingleMetadataInformation
 from src.test_runner.plotting.plot_generator import (
     LatencyComparisonPlotGenerator,
     EnteringProcessedTotalPlotGenerator,
@@ -127,7 +128,7 @@ class PDFOverviewGenerator:
                 height=self.row_heights["overview_page"][0] * usable_height,
                 top_padding=sum(self.row_heights["overview_page"][:0]) * usable_height,
             ).fill(
-                test_name="ramp-up",
+                test_name=metadata["test_name"],
                 test_date=benchmark_test_date,
                 generation_date=datetime.date.today(),
             )
@@ -143,6 +144,17 @@ class PDFOverviewGenerator:
             ).fill(text="Metadata and parameters")
         )
 
+        summary = self.metadata_configuration.get(metadata, test_identifier)
+        if "complete" in metadata:
+            summary[(1, 5)] = SingleMetadataInformation(
+                title="Run status", value="Complete" if metadata["complete"] else "Incomplete",
+            )
+            summary[(2, 4)] = SingleMetadataInformation(
+                title="Kafka acknowledged", value=f"{metadata['kafka_acknowledged']:,}",
+            )
+            summary[(2, 5)] = SingleMetadataInformation(
+                title="Terminal observed", value=f"{metadata['terminal']:,}",
+            )
         self.boxes["overview_page"]["metadata_row"].append(
             SectionContentMetadataBox(
                 page=self.document[0],
@@ -150,7 +162,7 @@ class PDFOverviewGenerator:
                 width=usable_width,
                 height=self.row_heights["overview_page"][2] * usable_height,
                 top_padding=sum(self.row_heights["overview_page"][:2]) * usable_height,
-            ).fill(self.metadata_configuration.get(metadata, test_identifier))
+            ).fill(summary)
         )
 
         self.boxes["overview_page"]["main_graph_title_row"].append(

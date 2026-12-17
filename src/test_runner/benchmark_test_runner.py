@@ -81,6 +81,7 @@ class BenchmarkTestRunner:
         """
         maximum_throughput_test = MaximumThroughputTest(
             full_length_in_seconds=args.length,
+            messages_per_second=args.data_rate,
         )
         maximum_throughput_test.execute_and_generate_report()
 
@@ -91,11 +92,11 @@ class BenchmarkTestRunner:
         Args:
              args: Parsed command line arguments containing test configuration.
         """
+        rates = [float(value) for value in args.data_rates.split(",")]
+        durations = [float(value) for value in args.durations.split(",")]
         ramp_up_test = RampUpTest(
-            messages_per_second_in_intervals=[
-                int(e) for e in args.data_rates.split(",")
-            ],
-            interval_lengths_in_seconds=[int(e) for e in args.durations.split(",")],
+            messages_per_second_in_intervals=rates,
+            interval_lengths_in_seconds=durations[0] if len(durations) == 1 else durations,
         )
         ramp_up_test.execute_and_generate_report()
 
@@ -165,8 +166,12 @@ class BenchmarkTestRunner:
         parser.add_argument(
             "--length",
             type=float,
-            help=f"Full length/duration in minutes [float | int], default: {CONFIG_TESTS['maximum_throughput']['length'] / 60}",
-            default=CONFIG_TESTS["maximum_throughput"]["length"] / 60,
+            help="Duration in seconds",
+            default=CONFIG_TESTS["maximum_throughput"]["length"],
+        )
+        parser.add_argument(
+            "--data_rate", type=float, help="Target DNS loglines per second",
+            default=CONFIG_TESTS["maximum_throughput"]["data_rate"],
         )
         parser.set_defaults(func=self._execute_maximum_throughput_with_report)
 
@@ -189,10 +194,10 @@ class BenchmarkTestRunner:
 
         parser.add_argument(
             "--durations",
-            help=f"Length/duration per interval in minutes [float | int | List[float | int]], "
+            help=f"Length/duration per interval in seconds [float | int | List[float | int]], "
             f"single value applies to all intervals, "
             f"default: {','.join(str(i) for i in default_durations)}",
-            default=",".join(str(i) for i in default_data_rates),
+            default=",".join(str(i) for i in default_durations),
         )
         parser.set_defaults(func=self._execute_ramp_up_with_report)
 

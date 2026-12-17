@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import Callable, List
 
 import polars as pl
-from torch.utils.data.dataset import Dataset
 
 from src.base.logging_config import get_logger
 
