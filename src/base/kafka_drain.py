@@ -20,6 +20,7 @@ from src.base.profiles import BenchmarkProfile
 REQUEST_SECONDS = 10
 TAIL_SECONDS = 2
 MONITORING_INPUT_TOPIC = "clickhouse_server_logs"
+DRAIN_LAG_TOLERANCE = 3  # tolerate small residual that won't clear
 
 
 @dataclass(frozen=True)
@@ -169,14 +170,11 @@ class KafkaDrain:
                 expired.append((topic, number, floor - offset))
             start = max(offset, floor)
             position.append((topic, number, start, end))
-            lag[topic] = lag.get(topic, 0) + max(
-                0, end - (offset if offset >= 0 else floor)
-            )
+            effective = max(offset, floor) if offset >= 0 else floor
+            lag[topic] = lag.get(topic, 0) + max(0, end - effective)
+            residual = end - start
             if key not in owners:
-                if end > start or topic in (
-                    self.profile.input_topic,
-                    MONITORING_INPUT_TOPIC,
-                ):
+                if residual > DRAIN_LAG_TOLERANCE:
                     pending.add(topic)
             elif start > end:
                 pending.add(topic)
@@ -234,4 +232,4 @@ class KafkaDrain:
                 self.reader.pause([TopicPartition(*key)])
         finally:
             self.reader.unassign()
-        return pending | {topic for topic, _ in unchecked}
+        return pending

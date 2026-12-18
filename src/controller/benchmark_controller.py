@@ -226,6 +226,7 @@ class BenchmarkController:
             return status
 
         try:
+            failures = []
             for rate in rates:
                 for repeat in range(1, repetitions + 1):
                     status = run(
@@ -242,9 +243,12 @@ class BenchmarkController:
                         repeat,
                     )
                     if status:
-                        return status
+                        failures.append(status)
             self.test_parameters = policy["burst"]
-            return run("burst", self.__handle_burst_input())
+            burst_status = run("burst", self.__handle_burst_input())
+            if failures:
+                return max(failures)
+            return burst_status
         finally:
             self.test_parameters = None
             LOGGER.info("Comparison summary: %s", directory)
