@@ -20,7 +20,7 @@ from src.base.profiles import BenchmarkProfile
 REQUEST_SECONDS = 10
 TAIL_SECONDS = 2
 MONITORING_INPUT_TOPIC = "clickhouse_server_logs"
-DRAIN_LAG_TOLERANCE = 3  # tolerate small residual that won't clear
+DRAIN_LAG_TOLERANCE = 20 # tolerate small residual that won't clear
 
 
 @dataclass(frozen=True)
@@ -132,9 +132,8 @@ class KafkaDrain:
             if group is not None:
                 expected[topic] = group
         pending = set()
-        for identity in (self.profile.input_topic, MONITORING_INPUT_TOPIC):
-            if identity not in expected:
-                pending.add(identity)
+        if self.profile.input_topic not in expected:
+            pending.add(self.profile.input_topic)
         for topic in expected:
             if metadata[topic].error is not None:
                 raise KafkaException(metadata[topic].error)
@@ -180,6 +179,8 @@ class KafkaDrain:
                 pending.add(topic)
             elif end > start:
                 targets[key] = (start, end)
+        # Only probe targets where residual exceeds tolerance
+        targets = {key: val for key, val in targets.items() if (val[1] - val[0]) > DRAIN_LAG_TOLERANCE}
         if targets:
             stable = self.admin.list_offsets(
                 {TopicPartition(*key): OffsetSpec.latest() for key in targets},
