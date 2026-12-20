@@ -144,6 +144,10 @@ class BenchmarkController:
         def run(test_name, arguments, rate=None, repeat=None):
             status, result = self._launch(test_name, arguments, collect_summary=True)
             measurement = result.get("steady_measurement", {})
+            stage_lag = result.get("kafka_stage_backlog", [])
+            measured_lag = [
+                row for row in stage_lag if row["measurement_growth"] is not None
+            ]
             p95 = measurement.get("p95_send_to_first_terminal_seconds")
             slo = policy["p95_slo_seconds"]
             passed = (
@@ -179,6 +183,15 @@ class BenchmarkController:
                     "opening_backlog": measurement.get("opening_backlog"),
                     "closing_backlog": measurement.get("closing_backlog"),
                     "backlog_growth": measurement.get("backlog_growth"),
+                    "stages_with_growing_kafka_lag": (
+                        ", ".join(
+                            row["stage"]
+                            for row in measured_lag
+                            if row["measurement_growth"] > 0
+                        )
+                        if measured_lag
+                        else None
+                    ),
                     "p95_send_to_first_terminal_seconds": p95,
                     "latency_samples": measurement.get("latency_samples"),
                     "terminal_coverage": result.get("terminal_coverage"),

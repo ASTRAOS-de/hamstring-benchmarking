@@ -88,7 +88,7 @@ class BurstMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (1, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
             (1, 3): RangeNumberPerTimeMetadataInformation(
@@ -161,7 +161,7 @@ class LongTermMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (2, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
         }
@@ -210,7 +210,7 @@ class MaximumThroughputMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (2, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
         }
@@ -259,7 +259,7 @@ class RampUpMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (1, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
             (1, 3): RangeNumberPerTimeMetadataInformation(

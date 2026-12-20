@@ -2,12 +2,15 @@
 
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event, Thread
 
 import pandas as pd
 from clickhouse_connect import get_client
+from clickhouse_connect.driver.exceptions import ClickHouseError
 from confluent_kafka import KafkaException
 
 from src import BASE_DIR
@@ -16,6 +19,7 @@ from src.base.profiles import BenchmarkProfile
 from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
 from src.base.utils import TimeUtils
+from src.test_runner.backlog import BacklogSample, export_stage_backlog
 
 LOGGER = get_logger("test_runner.monitoring")
 SQL_DIR = BASE_DIR / "resources" / "sql"
@@ -74,6 +78,7 @@ def _elapsed_seconds(end, start):
 class BenchmarkMonitoring:
     def __init__(self, profile: BenchmarkProfile):
         self.profile = profile
+        self.backlog_samples: list[BacklogSample] = []
         self.outcomes_sql = (
             (
                 SQL_DIR
@@ -92,6 +97,11 @@ class BenchmarkMonitoring:
         ).read_text()
         self.fill_sql = (SQL_DIR / "fill_levels.sql").read_text()
         self.buffer_sql = (SQL_DIR / "batch_wait.sql").read_text()
+        self.open_batches_sql = (
+            (SQL_DIR / "open_batches.sql")
+            .read_text()
+            .replace("INSTANCE_EXPRESSION", "''" if profile.legacy else "instance_name")
+        )
         monitoring = setup_config()["environment"]["monitoring"]
         server = monitoring["clickhouse_server"]
         self.poll_seconds = float(monitoring["poll_seconds"])
@@ -147,6 +157,31 @@ class BenchmarkMonitoring:
         """Verify isolation even for the first scenario or a standalone run."""
         return self._wait(None)
 
+    @contextmanager
+    def sample_load_backlog(self, baseline: Observation):
+        """Observe offsets while the sender runs, then hand the Kafka client back to drain."""
+        self.backlog_samples.append((baseline.until, "preflight", baseline.kafka))
+        done = Event()
+
+        def sample():
+            while not done.is_set():
+                now = TimeUtils.now()
+                snapshot = None
+                try:
+                    snapshot = self.kafka.snapshot(verify_tail=False, timeout=1)
+                except KafkaException as error:
+                    LOGGER.warning("Kafka backlog sample unavailable: %s", error)
+                self.backlog_samples.append((now, "load", snapshot))
+                done.wait(self.poll_seconds)
+
+        sampler = Thread(target=sample, name="benchmark-kafka-backlog")
+        sampler.start()
+        try:
+            yield
+        finally:
+            done.set()
+            sampler.join()
+
     def wait_for_outcomes(
         self,
         start: datetime,
@@ -155,7 +190,9 @@ class BenchmarkMonitoring:
         baseline: DrainSnapshot | None = None,
     ) -> Observation:
         if not acknowledged:
-            return Observation(TimeUtils.now(), False, "no_acknowledged_inputs", None)
+            until = TimeUtils.now()
+            self.backlog_samples.append((until, "drain", None))
+            return Observation(until, False, "no_acknowledged_inputs", None)
         return self._wait((start, input_prefix, acknowledged), baseline)
 
     def _wait(
@@ -183,6 +220,8 @@ class BenchmarkMonitoring:
                 snapshot = self.kafka.snapshot()
             except KafkaException as error:
                 LOGGER.warning("Kafka drain check unavailable: %s", error)
+            if cohort is not None:
+                self.backlog_samples.append((until, "drain", snapshot))
             if (
                 cohort is not None
                 and snapshot is not None
@@ -196,27 +235,30 @@ class BenchmarkMonitoring:
                 )
             counts = None
             ready = snapshot is not None and snapshot.drained
-            if ready and cohort is not None:
+            if cohort is not None:
                 start, input_prefix, acknowledged = cohort
                 params = dict(
                     _timestamp_parameters(start, until), input_prefix=input_prefix
                 )
                 counts = self.client.query(count_sql, parameters=params).result_rows[0]
                 # Legacy counts cover the isolated time window. The final ledger join verifies identity.
-                ready = counts[0] >= acknowledged and counts[1] >= acknowledged
+                ready = (
+                    ready and counts[0] >= acknowledged and counts[1] >= acknowledged
+                )
             now = time.monotonic()
             progress = (snapshot, counts)
             if progress != previous:
+                if previous is not None and counts != previous[1]:
+                    ready_since = None
                 previous = progress
                 last_progress = now
-                ready_since = None
                 if counts is not None:
                     LOGGER.info(
                         "Observed %s received and %s terminal of %s acknowledged inputs",
                         *counts[:2],
                         acknowledged,
                     )
-                elif snapshot is not None and snapshot.pending_topics:
+                if snapshot is not None and snapshot.pending_topics:
                     LOGGER.info(
                         "Waiting for Kafka data on %s",
                         ", ".join(snapshot.pending_topics),
@@ -234,6 +276,21 @@ class BenchmarkMonitoring:
             if now - last_progress >= self.idle_seconds:
                 return Observation(until, False, "no_drain_progress", snapshot)
             time.sleep(min(self.poll_seconds, self.timeout_seconds - (now - started)))
+
+    def export_backlog(self, directory, start, send_end, until, parameters):
+        stages = export_stage_backlog(
+            directory, self.profile, self.backlog_samples, start, send_end, parameters
+        )
+        try:
+            open_batches = self.client.query_df(
+                self.open_batches_sql, parameters=_timestamp_parameters(start, until)
+            )
+        except ClickHouseError as error:
+            LOGGER.warning("Open batch telemetry unavailable: %s", error)
+            return {"kafka_stage_backlog": stages, "open_batches_available": False}
+        open_batches["status"] = "in flight, progress unknown"
+        self._write_csv(directory, "open_batches.csv", open_batches)
+        return {"kafka_stage_backlog": stages, "open_batches_available": True}
 
     def export(
         self,

@@ -33,6 +33,7 @@ from src.test_runner.plotting.plot_generator import (
     FillLevelsComparisonPlotGenerator,
     LatenciesBoxplotGenerator,
     EnteringProcessedPerTimePlotGenerator,
+    PipelineBacklogPlotGenerator,
 )
 
 LOGGER = get_logger("test_runner.test_types")
@@ -144,11 +145,12 @@ class BaseTest:
                     f"The target never drained before input ({idle.reason}). See {self.test_run_directory / 'metadata.yml'}.",
                     self.metadata,
                 )
-            try:
-                self.execute()
-            finally:
-                producer.finish()
-            acknowledged_at = TimeUtils.now()
+            with monitoring.sample_load_backlog(idle):
+                try:
+                    self.execute()
+                finally:
+                    producer.finish()
+                acknowledged_at = TimeUtils.now()
             start = self.metadata["start_timestamp"]
             input_seconds = (self.metadata["end_timestamp"] - start).total_seconds()
             self.metadata.update(
@@ -182,6 +184,15 @@ class BaseTest:
                     observation.until,
                     workload.input_prefix,
                     workload.input_ledger(),
+                    self.metadata["parameters"],
+                )
+            )
+            self.metadata.update(
+                monitoring.export_backlog(
+                    self.test_run_directory / "data",
+                    start,
+                    self.metadata["end_timestamp"],
+                    observation.until,
                     self.metadata["parameters"],
                 )
             )
@@ -285,6 +296,9 @@ class BaseTest:
             test_identifier=test_identifier,
         ).plot()
 
+        if "kafka_stage_backlog" in self.metadata:
+            PipelineBacklogPlotGenerator(test_identifier).plot()
+
     def _generate_report(self, test_identifier: str, output_filename: str = "report"):
         """
         Generates the report from the generated result graphs.
@@ -303,6 +317,8 @@ class BaseTest:
             test_identifier=test_identifier,
             benchmark_test_date=datetime.date(self.metadata["end_timestamp"]),
         )
+        if "kafka_stage_backlog" in self.metadata:
+            generator.add_backlog_page(self.test_run_directory, self.metadata)
 
         # generate and save report
         generator.save_file(

@@ -61,19 +61,22 @@ class ComparisonSuiteTest(TestCase):
         self.assertEqual(summary["highest_passing_tested_rate"], 5)
         self.assertTrue(summary["suite_complete"])
 
-    def test_incomplete_run_preserves_summary_and_stops_before_next_scenario(self):
+    def test_incomplete_run_keeps_suite_status_failed_after_later_scenarios(self):
         controller = BenchmarkController("hamstring-current")
+        outcomes = [(1, {"complete": False})] + [(0, {"complete": True})] * 4
         with (
             TemporaryDirectory() as output,
             patch("src.controller.benchmark_controller.BASE_DIR", Path(output)),
             patch("src.controller.benchmark_controller.CONFIG", {"comparison": POLICY}),
-            patch.object(
-                controller, "_launch", return_value=(1, {"complete": False})
-            ) as launch,
+            patch.object(controller, "_launch", side_effect=outcomes),
         ):
             self.assertEqual(controller.run_comparison(), 1)
-            launch.assert_called_once()
             (summary_path,) = Path(output).glob("benchmark_results/*/comparison.yml")
             summary = yaml.safe_load(summary_path.read_text())
-        self.assertEqual(summary["scenarios_recorded"], 1)
+            with summary_path.with_name("summary.csv").open() as file:
+                rows = list(csv.DictReader(file))
+        self.assertEqual(
+            [row["exit_status"] for row in rows], ["1", "0", "0", "0", "0"]
+        )
+        self.assertEqual(summary["scenarios_recorded"], len(outcomes))
         self.assertFalse(summary["suite_complete"])

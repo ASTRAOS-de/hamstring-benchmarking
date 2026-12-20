@@ -79,6 +79,7 @@ class CurrentHamstringTest(TestCase):
     @patch("src.test_runner.monitoring.time")
     def test_terminal_telemetry_must_settle_after_late_branch_event(self, clock):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.backlog_samples = []
         monitor.poll_seconds = 1
         monitor.quiet_seconds = 2
         monitor.timeout_seconds = 10
@@ -100,6 +101,27 @@ class CurrentHamstringTest(TestCase):
         start = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.assertTrue(monitor.wait_for_outcomes(start, "example-", 2).settled)
         self.assertEqual(monitor.client.query.call_count, 4)
+
+    @patch("src.test_runner.monitoring.time")
+    def test_all_terminal_outcomes_cannot_hide_pending_kafka_work(self, clock):
+        monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.backlog_samples = []
+        monitor.poll_seconds = 1
+        monitor.quiet_seconds = 2
+        monitor.timeout_seconds = 10
+        monitor.idle_seconds = 4
+        monitor.outcomes_sql = "SELECT 1"
+        monitor.kafka = Mock()
+        monitor.kafka.snapshot.return_value = DrainSnapshot(
+            {"stage": 1}, ("stage",), ()
+        )
+        monitor.client = Mock()
+        monitor.client.query.return_value.result_rows = [(2, 2, 2, None)]
+        clock.monotonic.side_effect = [0, 0, 1, 2, 3, 4]
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        observation = monitor.wait_for_outcomes(start, "example-", 2)
+        self.assertFalse(observation.settled)
+        self.assertEqual(observation.reason, "no_drain_progress")
 
     @patch("src.test_runner.test_types.base.cast_dgta")
     def test_legacy_and_current_render_the_same_dns_workload(self, cast_dgta):
@@ -180,6 +202,7 @@ class CurrentHamstringTest(TestCase):
 
     def test_retention_overtaking_a_consumer_during_the_run_marks_it_incomplete(self):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.backlog_samples = []
         monitor.outcomes_sql = "SELECT 1"
         monitor.kafka = Mock()
         monitor.kafka.snapshot.return_value = DrainSnapshot(

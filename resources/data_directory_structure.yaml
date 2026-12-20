@@ -1,3 +1,9 @@
+pipeline_backlog:
+  output_filename: "pipeline_backlog.png"
+  files:
+    "Lag": "kafka_stage_backlog.csv"
+    "Outcomes": "outcomes.csv"
+
 latency_comparison:
   output_filename: "latency_comparison.png"
   files:
