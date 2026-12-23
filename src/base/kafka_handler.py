@@ -1,82 +1,66 @@
 import os
 
-import kafka
+from confluent_kafka import Producer
 
 from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
 
 LOGGER = get_logger()
-CONFIG = setup_config()
+KAFKA_BROKERS = setup_config()["environment"]["kafka_brokers"]
 
-HOSTNAME = os.getenv("HOSTNAME", "default_tid")
-CONSUMER_GROUP_ID = os.getenv("GROUP_ID", "default_gid")
-NUMBER_OF_INSTANCES = int(os.getenv("NUMBER_OF_INSTANCES", 1))
-KAFKA_BROKERS = CONFIG["environment"]["kafka_brokers"]
+
+def kafka_bootstrap_servers() -> str:
+    brokers = ",".join(
+        f"{broker['hostname']}:{broker['port']}" for broker in KAFKA_BROKERS
+    )
+    return os.getenv("KAFKA_BOOTSTRAP_SERVERS", brokers)
 
 
 class SimpleKafkaProduceHandler:
-    """Simple Kafka Producer wrapper without Write-Exactly-Once semantics
-
-    Provides basic message production capabilities with at-least-once delivery
-    guarantees. This implementation prioritizes simplicity and performance over
-    strict consistency guarantees.
-    """
+    """Queue records asynchronously and count delivery acknowledgements."""
 
     def __init__(self):
-        """Initializes the Kafka producer.
-
-        Sets up a Kafka producer with standard configuration for simple message
-        production without transactional guarantees. Broker addresses are
-        automatically configured from the global KAFKA_BROKERS setting.
-        """
-        self.brokers = ",".join(
-            [f"{broker['hostname']}:{broker['port']}" for broker in KAFKA_BROKERS]
+        self.producer = Producer(
+            {
+                "bootstrap.servers": kafka_bootstrap_servers(),
+                "enable.idempotence": True,
+                "allow.auto.create.topics": False,
+                "compression.type": "zstd",
+                "linger.ms": 5,
+                "delivery.timeout.ms": 30000,
+            }
         )
+        self.acknowledged = 0
+        self.failed = 0
+        self.attempted = 0
 
-        conf = {
-            "bootstrap_servers": self.brokers,
-            "enable_idempotence": False,
-            "acks": 1,
-        }
-        self.producer = kafka.KafkaProducer(**conf)
+    def check_topic(self, topic: str) -> None:
+        metadata = self.producer.list_topics(topic=topic, timeout=10).topics.get(topic)
+        if metadata is None or metadata.error or not metadata.partitions:
+            raise RuntimeError(
+                f"Kafka input topic {topic!r} is unavailable. Check the target stack and benchmark profile."
+            )
 
-    def produce(self, topic: str, data: str, key: None | str = None) -> None:
-        """Produce a message to the specified Kafka topic.
+    def _on_delivery(self, error, _message) -> None:
+        if error is None:
+            self.acknowledged += 1
+        else:
+            self.failed += 1
+            if self.failed == 1:
+                LOGGER.error("Kafka delivery failed: %s", error)
 
-        Encodes and sends the provided data to the specified topic. The producer
-        is flushed before sending to ensure message delivery. Empty data is
-        silently ignored.
-
-        Args:
-            topic (str): Target Kafka topic name.
-            data (str): Message data to send (ignored if empty).
-            key (str, optional): Optional message key for partitioning.
-                                 Default: None.
-
-        Raises:
-            KafkaException: If message production fails.
-            BufferError: If the producer's message buffer is full.
-        """
-        if not data:
-            return
-
-        future = self.producer.send(
-            topic=topic,
-            key=key,
-            value=data.encode(),
-        )
-        self.producer.flush()
-
+    def produce(self, topic: str, data: str, key: str | None = None) -> None:
+        self.attempted += 1
+        self.producer.poll(0)
         try:
-            future.get(timeout=10)
-        except Exception as e:
-            LOGGER.error(f"Failed to send message to {topic}: {e}")
+            self.producer.produce(
+                topic, value=data.encode(), key=key, on_delivery=self._on_delivery
+            )
+        except BufferError as error:
+            # Preserve the offered load and record backpressure instead of stalling all intervals.
+            self._on_delivery(error, None)
 
-    def __del__(self) -> None:
-        """Cleanup method called when the object is destroyed
-
-        Ensures that all pending messages are flushed before the producer
-        is destroyed, preventing message loss.
-        """
-        if hasattr(self, "producer"):
-            self.producer.flush()
+    def finish(self) -> None:
+        if self.producer.flush(35):
+            self.producer.purge()
+            self.producer.flush(5)

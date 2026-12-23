@@ -42,7 +42,7 @@ class MetadataConfiguration:
 
         df = pd.read_csv(modules_to_csv_paths["Entering"])
         if df.empty:
-            return
+            return 0
 
         df["timestamp_in"] = pd.to_datetime(df["timestamp_in"])
         latest_row = df.sort_values(by="timestamp_in").iloc[-1]
@@ -51,7 +51,7 @@ class MetadataConfiguration:
 
 class BurstMetadata(MetadataConfiguration):
 
-    def get(self, metadata: dict) -> dict[tuple[int, int], SingleMetadataInformation]:
+    def get(self, metadata: dict, test_identifier: str = "") -> dict[tuple[int, int], SingleMetadataInformation]:
         """Retrieves metadata for Burst tests.
 
         Args:
@@ -71,7 +71,6 @@ class BurstMetadata(MetadataConfiguration):
             # calculation
             total_duration = end_timestamp - start_timestamp
 
-            number_of_bursts = len(parameters["interval_lengths_in_seconds"]) / 2
             normal_rate_msg_per_sec = min(
                 parameters["messages_per_second_in_intervals"]
             )
@@ -89,7 +88,7 @@ class BurstMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (1, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
             (1, 3): RangeNumberPerTimeMetadataInformation(
@@ -98,7 +97,7 @@ class BurstMetadata(MetadataConfiguration):
                 per="s",
             ),
             (1, 4): RangeNumberPerTimeMetadataInformation(
-                title="Normal data rate",
+                title="Burst data rate",
                 values=burst_rate_msg_per_sec,
                 per="s",
             ),
@@ -121,7 +120,7 @@ class BurstMetadata(MetadataConfiguration):
 
 class LongTermMetadata(MetadataConfiguration):
 
-    def get(self, metadata: dict) -> dict[tuple[int, int], SingleMetadataInformation]:
+    def get(self, metadata: dict, test_identifier: str = "") -> dict[tuple[int, int], SingleMetadataInformation]:
         """Retrieves metadata for Long Term tests.
 
         Args:
@@ -162,7 +161,7 @@ class LongTermMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (2, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
         }
@@ -170,7 +169,7 @@ class LongTermMetadata(MetadataConfiguration):
 
 class MaximumThroughputMetadata(MetadataConfiguration):
 
-    def get(self, metadata: dict) -> dict[tuple[int, int], SingleMetadataInformation]:
+    def get(self, metadata: dict, test_identifier: str = "") -> dict[tuple[int, int], SingleMetadataInformation]:
         """Retrieves metadata for Maximum Throughput tests.
 
         Args:
@@ -211,7 +210,7 @@ class MaximumThroughputMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (2, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
         }
@@ -260,7 +259,7 @@ class RampUpMetadata(MetadataConfiguration):
                 include_date=(start_timestamp.date() != end_timestamp.date()),
             ),
             (1, 2): DurationMetadataInformation(
-                title="Total duration",
+                title="Input duration",
                 value=total_duration,
             ),
             (1, 3): RangeNumberPerTimeMetadataInformation(

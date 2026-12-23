@@ -8,9 +8,12 @@ from matplotlib import pyplot as plt, ticker
 
 from src.base.logging_config import get_logger
 from src.base.utils import ReadWriteUtils
+from src.test_runner.backlog import LAG, STAGE_LABELS
 from src.test_runner.plotting.colors import Colors
 
 LOGGER = get_logger("test_runner.plotting.plot_generator")
+TELEMETRY_GAP_SECONDS = 2
+THROUGHPUT_LABELS = {"Entering": "Received", "Processed": "First terminal"}
 
 
 class PlotGenerator:
@@ -41,6 +44,7 @@ class PlotGenerator:
         output_filepath.parent.mkdir(parents=True, exist_ok=True)
 
         plt.savefig(output_filepath, dpi=300, bbox_inches="tight")
+        plt.close()
         LOGGER.info(f"File saved at {output_filepath}")
 
     def _get_start_time(self) -> datetime.datetime:
@@ -50,6 +54,29 @@ class PlotGenerator:
             datetime.datetime: The start timestamp.
         """
         return self.metadata["start_timestamp"]
+
+    def _elapsed_seconds(self, latest_sample: float = 0.0) -> float:
+        observed_through = self.metadata.get("observed_through")
+        if observed_through is not None:
+            duration = (observed_through - self._get_start_time()).total_seconds()
+        else:
+            end_time = self.metadata.get("end_timestamp")
+            sent_for = (
+                (end_time - self._get_start_time()).total_seconds() if end_time else 0
+            )
+            duration = max(sent_for, latest_sample)
+        return duration if duration > 0 else 1.0
+
+    @staticmethod
+    def _set_elapsed_axis(limit: float, tick_interval: Optional[int] = None):
+        axis = plt.gca()
+        axis.set_xlim(0, limit)
+        locator = (
+            ticker.MaxNLocator(nbins=7)
+            if tick_interval is None
+            else ticker.MultipleLocator(tick_interval)
+        )
+        axis.xaxis.set_major_locator(locator)
 
     def _set_up_initial_figure(self, fig_size: Optional[tuple[float, float]]):
         """Sets up the initial matplotlib figure.
@@ -67,18 +94,18 @@ class PlotGenerator:
         plt.figure(figsize=(fig_width, fig_height))
 
     @staticmethod
-    def _determine_time_unit(max_value: int, input_unit: str) -> [str, int]:
+    def _determine_time_unit(max_value: float, input_unit: str) -> tuple[str, int]:
         """Determines the best time unit (us, ms, s, min, h, d) for a given value.
 
         Args:
-            max_value (int): The maximum value to scale against.
+            max_value (float): The maximum value to scale against.
             input_unit (str): The unit of the input value.
 
         Returns:
-            list[str, int]: A list containing the unit string and the scaling factor.
+            tuple[str, int]: The unit string and the number of microseconds per unit.
         """
         max_value_in_seconds = datetime.timedelta(
-            **{input_unit: int(max_value)}
+            **{input_unit: float(max_value)}
         ).total_seconds()
         max_value_in_microseconds = max_value_in_seconds * (10**6)
 
@@ -106,33 +133,31 @@ class PlotGenerator:
 
 class GraphPlotGenerator(PlotGenerator):
 
-    @staticmethod
-    def _set_x_ticks(x_unit: str):
-        """Sets the ticks on the x-axis.
-
-        Args:
-            x_unit (str): The unit of the x-axis.
-        """
-        if x_unit == "s":
-            plt.gca().xaxis.set_major_locator(ticker.MultipleLocator(30))
+    def _elapsed_axis(self, latest_sample: float) -> tuple[str, float, float]:
+        duration = self._elapsed_seconds(latest_sample)
+        unit, microseconds_per_unit = self._determine_time_unit(duration, "seconds")
+        seconds_per_unit = microseconds_per_unit / 1_000_000
+        return unit, seconds_per_unit, duration / seconds_per_unit
 
     @staticmethod
-    def _add_interval_lines(intervals_in_sec: Optional[list[int]]):
-        """Adds vertical dashed lines to indicate intervals.
+    def _add_interval_lines(
+        intervals_in_sec: Optional[list[int]], seconds_per_unit: float
+    ):
+        """Mark workload interval boundaries on the scaled elapsed-time axis."""
+        for seconds in np.cumsum(intervals_in_sec or []):
+            plt.axvline(
+                seconds / seconds_per_unit, color="gray", linestyle="--", linewidth=1
+            )
 
-        Args:
-            intervals_in_sec (Optional[list[int]]): List of interval lengths in seconds.
-        """
-        if intervals_in_sec is not None:
-            x_values = [0]
-
-            for i in intervals_in_sec:
-                x_values.append(x_values[-1] + i)
-
-            for x in x_values[1:]:
-                plt.axvline(
-                    x, color="gray", linestyle="--", linewidth=1
-                )  # TODO: Check for different x_units
+    @staticmethod
+    def _break_at_gaps(
+        elapsed: pd.Series, values: pd.Series, seconds_per_unit: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        gaps = np.flatnonzero(elapsed.diff() > TELEMETRY_GAP_SECONDS)
+        return (
+            np.insert(elapsed.to_numpy(dtype=float) / seconds_per_unit, gaps, np.nan),
+            np.insert(values.to_numpy(dtype=float), gaps, np.nan),
+        )
 
     @staticmethod
     @abstractmethod
@@ -218,7 +243,6 @@ class LatencyComparisonPlotGenerator(GraphPlotGenerator):
                 )
 
             dataframes[name] = df
-            df.loc[df["time"].diff() > 2, "value"] = np.nan  # fill gaps
 
             df_max_time = df["time"].max()
             if df_max_time > total_max_time:
@@ -228,17 +252,17 @@ class LatencyComparisonPlotGenerator(GraphPlotGenerator):
             if df_max_value > total_max_value:
                 total_max_value = df_max_value
 
-        x_unit, x_scale = self._determine_time_unit(total_max_time, "seconds")
+        x_unit, seconds_per_unit, limit = self._elapsed_axis(total_max_time)
         y_unit, y_scale = self._determine_time_unit(total_max_value, y_input_unit)
 
         for name, df in dataframes.items():
-            self.__plot_core(name, df, x_scale, y_scale, Colors().get_color(name))
+            self.__plot_core(
+                name, df, seconds_per_unit, y_scale, Colors().get_color(name)
+            )
 
-        self._add_interval_lines(self.intervals_in_sec)
-        self._add_interval_markings()
-
-        plt.xlim(left=0)
-        self._set_x_ticks(x_unit)
+        self._set_elapsed_axis(limit)
+        self._add_interval_lines(self.intervals_in_sec, seconds_per_unit)
+        self._add_interval_markings(seconds_per_unit)
 
         self._activate_grid()
         self._set_labels(x_unit, y_unit, median_smooth)
@@ -249,12 +273,15 @@ class LatencyComparisonPlotGenerator(GraphPlotGenerator):
         self.save_to_file()
 
     def __plot_core(
-        self, name: str, df: pd.DataFrame, x_scale: int, y_scale: int, color
+        self, name: str, df: pd.DataFrame, seconds_per_unit: float, y_scale: int, color
     ):
+        elapsed, latency = self._break_at_gaps(
+            df["time"], df["value"], seconds_per_unit
+        )
         plt.yscale("log")
         plt.plot(
-            df["time"] / x_scale * (10**6),
-            df["value"] / y_scale,
+            elapsed,
+            latency / y_scale,
             marker="o",
             markersize=1,
             label=name,
@@ -280,40 +307,36 @@ class LatencyComparisonPlotGenerator(GraphPlotGenerator):
     def _activate_grid():
         plt.grid(color="lightgray")
 
-    def _add_interval_markings(self):
+    def _add_interval_markings(self, seconds_per_unit: float):
         if (
             self.intervals_in_sec is not None
             and self.data_rates_per_interval is not None
             and len(self.intervals_in_sec) == len(self.data_rates_per_interval)
         ):
-            # prepare list of interval starting times
-            interval_starts_in_sec = [
-                sum(self.intervals_in_sec[:i])
-                for i in range(len(self.intervals_in_sec))
-            ]
-            interval_starts_in_sec.append(
-                sum(self.intervals_in_sec[: len(self.intervals_in_sec)])
-            )  # add interval after the test
-
-            # prepare list of data rates
-            data_rates_per_interval = self.data_rates_per_interval.copy()
-            data_rates_per_interval.append(0)  # add 0 after the test
-
-            y_max = plt.ylim()[1]
-
-            for rate, interval_start in zip(
-                data_rates_per_interval, interval_starts_in_sec
-            ):
-                plt.annotate(
-                    f"{rate:,}/s \u2192",  # arrow to the right
-                    xy=(interval_start, y_max),
-                    xytext=(0, 9),
+            axis = plt.gca()
+            limit = axis.get_xlim()[1]
+            width_points = axis.get_position().width * axis.figure.get_figwidth() * 72
+            font_size = 7
+            minimum_gap = (font_size + 2) * limit / width_points
+            next_label = 0
+            starts = np.cumsum([0, *self.intervals_in_sec]) / seconds_per_unit
+            for rate, start in zip([*self.data_rates_per_interval, 0], starts):
+                if not next_label <= start <= limit:
+                    continue
+                axis.annotate(
+                    f"{rate:g}/s",
+                    xy=(start, 1),
+                    xycoords=("data", "axes fraction"),
+                    xytext=(0, 3),
                     textcoords="offset points",
                     ha="left",
-                    va="top",
-                    fontsize=7,
+                    va="center",
+                    rotation=90,
+                    rotation_mode="anchor",
+                    fontsize=font_size,
                     color="gray",
                 )
+                next_label = start + minimum_gap
 
 
 class FillLevelsComparisonPlotGenerator(GraphPlotGenerator):
@@ -377,7 +400,6 @@ class FillLevelsComparisonPlotGenerator(GraphPlotGenerator):
                 )
 
             dataframes[name] = df
-            df.loc[df["timestamp"].diff() > 2, "entry_count"] = np.nan  # fill gaps
 
             df_max_time = df["timestamp"].max()
             if df_max_time > total_max_time:
@@ -387,15 +409,13 @@ class FillLevelsComparisonPlotGenerator(GraphPlotGenerator):
             if df_max_value > total_max_value:
                 total_max_value = df_max_value
 
-        x_unit, x_scale = self._determine_time_unit(total_max_time, "seconds")
+        x_unit, seconds_per_unit, limit = self._elapsed_axis(total_max_time)
 
         for name, df in dataframes.items():
-            self.__plot_core(name, df, x_scale, Colors().get_color(name))
+            self.__plot_core(name, df, seconds_per_unit, Colors().get_color(name))
 
-        self._add_interval_lines(self.intervals_in_sec)
-
-        plt.xlim(left=0)
-        self._set_x_ticks(x_unit)
+        self._set_elapsed_axis(limit)
+        self._add_interval_lines(self.intervals_in_sec, seconds_per_unit)
 
         self._activate_grid()
         self._set_labels(x_unit, median_smooth)
@@ -405,11 +425,14 @@ class FillLevelsComparisonPlotGenerator(GraphPlotGenerator):
 
         self.save_to_file()
 
-    def __plot_core(self, name: str, df: pd.DataFrame, x_scale: int, color):
+    def __plot_core(self, name: str, df: pd.DataFrame, seconds_per_unit: float, color):
+        elapsed, fill_level = self._break_at_gaps(
+            df["timestamp"], df["entry_count"], seconds_per_unit
+        )
         plt.yscale("log")
         plt.plot(
-            df["timestamp"] / x_scale * (10**6),
-            df["entry_count"],
+            elapsed,
+            fill_level,
             marker="o",
             markersize=1,
             label=name,
@@ -505,18 +528,21 @@ class EnteringProcessedTotalPlotGenerator(GraphPlotGenerator):
             if max_time > total_max_time:
                 total_max_time = max_time
 
-        x_unit, x_scale = self._determine_time_unit(total_max_time, "seconds")
+        x_unit, seconds_per_unit, limit = self._elapsed_axis(total_max_time)
 
         # 2. Plot
         for name, df in dataframes.items():
             self.__plot_core(
-                name, df, downsample_factor, Colors().get_color(name), x_scale
+                name,
+                df,
+                downsample_factor,
+                Colors().get_color(name),
+                seconds_per_unit,
+                limit,
             )
 
-        self._add_interval_lines(self.intervals_in_sec)
-
-        plt.xlim(left=0)
-        self._set_x_ticks(x_unit)
+        self._set_elapsed_axis(limit)
+        self._add_interval_lines(self.intervals_in_sec, seconds_per_unit)
 
         self._activate_grid()
         self._set_labels(x_unit)
@@ -526,21 +552,31 @@ class EnteringProcessedTotalPlotGenerator(GraphPlotGenerator):
         self.save_to_file()
 
     def __plot_core(
-            self,
-            name: str,
-            df: pd.DataFrame,
-            downsample_factor: int,
-            color,
-            x_scale: int,
+        self,
+        name: str,
+        df: pd.DataFrame,
+        downsample_factor: int,
+        color,
+        seconds_per_unit: float,
+        limit: float,
     ):
-        n = max(1, len(df) // downsample_factor)  # downsample for better performance
-        plt.plot(
-            df["time"][::n] * (10 ** 6) / x_scale,
-            df["cumulative_count"][::n],
-            linestyle="-",
-            label=name,
+        elapsed = df["time"].to_numpy() / seconds_per_unit
+        counts = df["cumulative_count"].to_numpy()
+        stride = max(1, len(df) // downsample_factor)
+        gaps = np.flatnonzero(df["time"].diff() > TELEMETRY_GAP_SECONDS)
+        # Keep both ends of a quiet period and the final event even when downsampling.
+        samples = np.unique(
+            np.r_[np.arange(0, len(df), stride), gaps - 1, gaps, len(df) - 1]
+        )
+        plt.step(
+            np.r_[min(0, elapsed[0]), elapsed[samples], max(limit, elapsed[-1])],
+            np.r_[0, counts[samples], counts[-1]],
+            where="post",
+            label=THROUGHPUT_LABELS.get(name, name),
             color=color,
         )
+        if gaps.size:
+            plt.scatter(elapsed[gaps], counts[gaps], s=7, color=color, zorder=3)
 
     @staticmethod
     def _get_x_label():
@@ -610,42 +646,29 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
             self.plot_name, self.test_identifier
         )
 
-        # 1. Determine duration and bucket unit
-        duration_check_file = modules_to_csv_paths.get("Entering Second")
-        if not duration_check_file:
-            # Fallback to any file if specific key not present
-            duration_check_file = next(iter(modules_to_csv_paths.values()))
+        latest_sample = 0.0
+        if self.metadata.get("observed_through") is None:
+            for name in ("Entering Second", "Processed Second"):
+                file = modules_to_csv_paths.get(name)
+                if not file:
+                    continue
+                df = pd.read_csv(file)
+                if not df.empty:
+                    time_col = self._get_time_column_name(df, file)
+                    last_bucket = pd.to_datetime(df[time_col]).max()
+                    elapsed = (
+                        last_bucket - start_time.replace(tzinfo=None)
+                    ).total_seconds()
+                    latest_sample = max(latest_sample, elapsed + 1)
 
-        df_check = pd.read_csv(duration_check_file)
-        if df_check.empty:
-            LOGGER.warning("Data file for duration check is empty.")
-            return
-
-        time_col_check = self._get_time_column_name(df_check, str(duration_check_file))
-        df_check[time_col_check] = pd.to_datetime(df_check[time_col_check])
-        duration_seconds = (df_check[time_col_check].max() - df_check[time_col_check].min()).total_seconds()
-
+        duration_seconds = self._elapsed_seconds(latest_sample)
         bucket_unit = self._determine_bucket_unit(duration_seconds)
-        LOGGER.debug(f"Determined bucket unit: {bucket_unit} for duration {duration_seconds}s")
+        seconds_per_bucket = {"second": 1, "minute": 60, "hour": 3600}[bucket_unit]
+        limit = duration_seconds / seconds_per_bucket
+        self._set_elapsed_axis(limit, x_major_locator)
 
-        # 2. Select files based on bucket unit
-        if bucket_unit == "second":
-            entering_key = "Entering Second"
-            processed_key = "Processed Second"
-        elif bucket_unit == "minute":
-            entering_key = "Entering Minute"
-            processed_key = "Processed Minute"
-        else:  # hour
-            entering_key = "Entering Hour"
-            processed_key = "Processed Hour"
-
-        files_to_plot = {
-            entering_key: modules_to_csv_paths.get(entering_key),
-            processed_key: modules_to_csv_paths.get(processed_key)
-        }
-
-        # 3. Plot
-        for name, file in files_to_plot.items():
+        for name, sign in (("Entering", 1), ("Processed", -1)):
+            file = modules_to_csv_paths.get(f"{name} {bucket_unit.title()}")
             if not file:
                 LOGGER.warning(f"File for {name} not found in configuration.")
                 continue
@@ -654,57 +677,39 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
             if df.empty:
                 continue  # skip empty datafiles
 
-            time_col = self._get_time_column_name(df, str(file))
-            df[time_col] = pd.to_datetime(df[time_col])
-            df = df.sort_values(by=time_col)
+            time_col = self._get_time_column_name(df, file)
+            elapsed = pd.to_datetime(df[time_col]) - start_time.replace(tzinfo=None)
+            bucket_start = elapsed.dt.total_seconds() / seconds_per_bucket
+            # The first and last wall-clock buckets may straddle the observed window.
+            left = bucket_start.clip(lower=0)
+            width = (bucket_start + 1).clip(upper=limit) - left
+            visible = width > 0
+            if visible.any():
+                count_col = self._get_count_column_name(df, file)
+                plt.bar(
+                    left[visible],
+                    sign * df.loc[visible, count_col],
+                    width=width[visible] * bar_width,
+                    align="edge",
+                    label=THROUGHPUT_LABELS[name],
+                )
 
-            # Calculate time since start in the appropriate unit
-            df["time_since_start"] = self._calculate_time_since_start(
-                df[time_col], start_time, bucket_unit
-            )
-
-            # Filter out negative time values (before start)
-            df = df[df["time_since_start"] >= 0]
-
-            count_col = self._get_count_column_name(df, str(file))
-
-            time_data = df["time_since_start"]
-            count_data = df[count_col]
-
-            label_name = "Entering" if "Entering" in name else "Processed"
-            if "Entering" in name:
-                self.__plot_core(label_name, time_data, count_data, bar_width)
-            else:
-                self.__plot_core(label_name, time_data, -count_data, bar_width)
-
-        # Set x_major_locator based on bucket unit if not explicitly provided
-        if x_major_locator is None:
-            x_major_locator = self._get_default_x_major_locator(bucket_unit)
-        
-        plt.gca().xaxis.set_major_locator(ticker.MultipleLocator(x_major_locator))
         plt.gca().yaxis.set_major_locator(ticker.MultipleLocator(y_major_locator))
-
         self._set_labels(bucket_unit)
 
-        plt.legend()
+        if plt.gca().containers:
+            plt.legend()
+        else:
+            plt.gca().text(
+                0.5,
+                0.5,
+                "No inputs observed",
+                ha="center",
+                transform=plt.gca().transAxes,
+            )
         self._activate_grid()
 
         self.save_to_file()
-
-    def __plot_core(
-        self,
-        name: str,
-        time_data: pd.DataFrame,
-        count_data: pd.DataFrame,
-        bar_width: float,
-    ):
-        plt.bar(
-            time_data,
-            count_data,
-            width=bar_width,
-            align="edge",
-            label=name,
-        )
 
     @staticmethod
     def _get_x_label(bucket_unit: str) -> str:
@@ -761,74 +766,6 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
                 return "second"
 
     @staticmethod
-    def _calculate_time_since_start(
-            timestamps: pd.Series, start_time: datetime.datetime, bucket_unit: str
-    ) -> pd.Series:
-        """Calculate time since start in the appropriate unit.
-
-        Args:
-            timestamps (pd.Series): Series of timestamps.
-            start_time (datetime.datetime): Start time of the test.
-            bucket_unit (str): Unit for the bucket ("second", "minute", or "hour").
-
-        Returns:
-            pd.Series: Series with time values in the appropriate unit.
-        """
-        time_diff_seconds = (
-                timestamps - start_time.replace(tzinfo=None)
-        ).dt.total_seconds()
-
-        match bucket_unit:
-            case "second":
-                return time_diff_seconds
-            case "minute":
-                return time_diff_seconds / 60
-            case "hour":
-                return time_diff_seconds / 3600
-            case _:
-                return time_diff_seconds
-
-    @staticmethod
-    def _get_floor_frequency(bucket_unit: str) -> str:
-        """Get the pandas frequency string for floor operation.
-
-        Args:
-            bucket_unit (str): Unit for the bucket ("second", "minute", or "hour").
-
-        Returns:
-            str: Pandas frequency string.
-        """
-        match bucket_unit:
-            case "second":
-                return "s"
-            case "minute":
-                return "min"
-            case "hour":
-                return "h"
-            case _:
-                return "min"
-
-    @staticmethod
-    def _get_default_x_major_locator(bucket_unit: str) -> int:
-        """Get default x-axis major locator based on bucket unit.
-
-        Args:
-            bucket_unit (str): Unit for the bucket ("second", "minute", or "hour").
-
-        Returns:
-            int: Default interval for x-axis ticks.
-        """
-        match bucket_unit:
-            case "second":
-                return 10  # Every 10 seconds
-            case "minute":
-                return 1  # Every minute
-            case "hour":
-                return 1  # Every hour
-            case _:
-                return 1
-
-    @staticmethod
     def _get_time_column_name(df: pd.DataFrame, filename: str) -> str:
         if "time_bucket" in df.columns:
             return "time_bucket"
@@ -849,6 +786,79 @@ class EnteringProcessedPerTimePlotGenerator(PlotGenerator):
             return "total_count"
         else:
             raise ValueError(f"No recognized count column in {filename}, found columns: {df.columns}")
+
+
+class PipelineBacklogPlotGenerator(PlotGenerator):
+    def __init__(self, test_identifier: str):
+        super().__init__("pipeline_backlog", test_identifier)
+
+    def plot(self):
+        paths = ReadWriteUtils.get_modules_to_csv_filepaths(
+            self.plot_name, self.test_identifier
+        )
+        lag = pd.read_csv(paths["Lag"])
+        outcomes = pd.read_csv(paths["Outcomes"], usecols=["first_terminal_at"])
+        start = self._get_start_time()
+        duration = self._elapsed_seconds()
+        unit, microseconds = self._determine_time_unit(duration, "seconds")
+        seconds_per_unit = microseconds / 1_000_000
+        _, (throughput, backlog) = plt.subplots(2, 1, figsize=(9, 6), sharex=True)
+
+        # Bin outcomes from the actual run start. Normalize the final partial bucket by its width.
+        bucket_seconds = max(1, round(duration / 60))
+        edges = np.r_[np.arange(0, duration, bucket_seconds), duration]
+        terminal = pd.to_datetime(
+            outcomes["first_terminal_at"], utc=True, format="mixed"
+        )
+        completion_times = (terminal - start).dt.total_seconds().dropna()
+        counts, _ = np.histogram(completion_times, bins=edges)
+        throughput.stairs(
+            counts / np.diff(edges), edges / seconds_per_unit, color="#23589a"
+        )
+        throughput.set_ylabel("First terminal\n(loglines/s)")
+
+        lag["elapsed"] = (
+            pd.to_datetime(lag["timestamp"], utc=True, format="mixed") - start
+        ).dt.total_seconds().clip(lower=0) / seconds_per_unit
+        for stage, samples in lag.groupby("stage", sort=False):
+            if samples[LAG].notna().any():
+                backlog.plot(
+                    samples["elapsed"],
+                    samples[LAG],
+                    marker=".",
+                    markersize=3,
+                    label=STAGE_LABELS.get(stage, stage),
+                )
+        backlog.set_ylabel("Kafka offset lag")
+        if lag[LAG].max() > 100:
+            backlog.set_yscale("symlog", linthresh=10)
+        if backlog.lines:
+            backlog.legend(
+                loc="upper center", bbox_to_anchor=(0.5, -0.24),
+                ncols=4, fontsize=8, frameon=False,
+            )
+        else:
+            backlog.text(
+                0.5,
+                0.5,
+                "No Kafka lag samples",
+                ha="center",
+                transform=backlog.transAxes,
+            )
+
+        send_end = (
+            self.metadata["end_timestamp"] - start
+        ).total_seconds() / seconds_per_unit
+        for axis in (throughput, backlog):
+            axis.axvline(send_end, color="gray", linestyle="--", linewidth=1)
+            axis.grid(alpha=0.25)
+        throughput.set_title(
+            "Dashed line marks the end of sending", fontsize=9, loc="left"
+        )
+        backlog.set_xlabel(f"Elapsed time [{unit}]")
+        self._set_elapsed_axis(duration / seconds_per_unit)
+        plt.tight_layout()
+        self.save_to_file()
 
 
 class LatenciesBoxplotGenerator(PlotGenerator):
@@ -902,6 +912,10 @@ class LatenciesBoxplotGenerator(PlotGenerator):
                 )
                 vals = df["value"]
 
+            vals = vals[vals > 0]
+            if vals.empty:
+                continue
+
             current_max = vals.max()
             if current_max > max_val_us:
                 max_val_us = current_max
@@ -920,13 +934,16 @@ class LatenciesBoxplotGenerator(PlotGenerator):
         self.save_to_file()
 
     def __plot_core(self, data: list, labels: list):
+        if not data:
+            plt.gca().text(0.5, 0.5, "No latency samples", ha="center", transform=plt.gca().transAxes)
+            return
         boxplot_style = self._get_boxplot_style()
 
         plt.yscale("log")
         plt.tight_layout()
         plt.boxplot(
             data,
-            labels=labels,
+            tick_labels=labels,
             vert=True,
             patch_artist=False,  # no filled boxes
             boxprops=boxplot_style.get("boxprops"),
@@ -935,6 +952,7 @@ class LatenciesBoxplotGenerator(PlotGenerator):
             medianprops=boxplot_style.get("medianprops"),
             flierprops=boxplot_style.get("flierprops"),
         )
+        plt.xticks(rotation=20, ha="right")
 
     @staticmethod
     def _get_y_label(unit: str):

@@ -1,22 +1,26 @@
-import ipaddress
+import hashlib
+import json
+import os
 import random
 import re
-import subprocess
-import time
 from abc import abstractmethod
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any
+from uuid import uuid4
 
-import polars as pl
+import pandas as pd
 import progressbar
 
 from src import BASE_DIR
-from src.base.dataset import Dataset, DatasetLoader
+from src.base.dataset import cast_dgta
 from src.base.kafka_handler import SimpleKafkaProduceHandler
 from src.base.logging_config import get_logger
-from src.base.utils import ReadWriteUtils
-from src.base.utils import TimeUtils
+from src.base.profiles import load_profile
+from src.base.setup_config import setup_config
+from src.base.utils import ReadWriteUtils, TimeUtils
+from src.test_runner.monitoring import BenchmarkMonitoring
 from src.test_runner.plotting.metadata_configuration import (
     MetadataConfiguration,
 )
@@ -29,10 +33,21 @@ from src.test_runner.plotting.plot_generator import (
     FillLevelsComparisonPlotGenerator,
     LatenciesBoxplotGenerator,
     EnteringProcessedPerTimePlotGenerator,
+    PipelineBacklogPlotGenerator,
 )
-from src.test_runner.test_types import LATENCIES_COMPARISON_FILENAME, CLICKHOUSE_CONTAINER_NAME
 
 LOGGER = get_logger("test_runner.test_types")
+DNS_DOMAIN = re.compile(
+    r"(?=.{1,253}$)((?!-)[A-Za-z0-9-]{1,63}(?<!-)\.)+[A-Za-z]{2,63}"
+)
+
+
+class BenchmarkRunIncomplete(RuntimeError):
+    """The run failed an input accounting or pipeline drain check."""
+
+    def __init__(self, message: str, metadata: dict):
+        super().__init__(message)
+        self.metadata = metadata
 
 
 class BaseTest:
@@ -97,40 +112,171 @@ class BaseTest:
         LOGGER.info(f"{self.metadata['test_name']}: Finish test")
 
     def execute_and_generate_report(self):
-        """Handles the entire benchmark test procedure required for generating a report. Executes the test and
-        generates the report from the resulting data."""
-        self.__validate_filename(self.metadata["test_name"])
-
-        self.__cleanup_clickhouse_database()
-        LOGGER.info(
-            f"{self.metadata['test_name']} Preparation: Database cleanup finished"
+        """Produce benchmark traffic, then export its observed pipeline telemetry."""
+        name = self.metadata["test_name"].lower().replace(" ", "_")
+        self.__validate_filename(name)
+        workload = self.dataset_generator
+        test_identifier = (
+            f"{TimeUtils.now():%Y%m%d_%H%M%S}_{name}_{workload.run_id[:8]}"
+        )
+        self.test_run_directory = BASE_DIR / "benchmark_results" / test_identifier
+        self.test_run_directory.mkdir(parents=True)
+        self.metadata.update(
+            run_id=workload.run_id,
+            report_directory=str(self.test_run_directory),
+            profile=workload.profile.name,
+            target_label=os.getenv("BENCHMARK_TARGET_LABEL") or workload.profile.name,
+            outcome_source="kafka" if workload.profile.legacy else "clickhouse",
+            kafka_topic=workload.profile.input_topic,
+            dataset_path=str(workload.dataset_path),
+            workload_seed=workload.seed,
+            dataset_sha256=workload.dataset_sha256,
+            planned_messages=self.total_message_count,
         )
 
-        self.execute()
-        self.__check_if_all_data_is_processed()
+        producer = self.kafka_producer
+        with closing(BenchmarkMonitoring(workload.profile)) as monitoring:
+            monitoring.check_schema()
+            producer.check_topic(workload.profile.input_topic)
+            idle = monitoring.wait_for_idle()
+            self._save_observation(idle, prefix="preflight_")
+            if not idle.settled:
+                self._write_metadata_to_file()
+                raise BenchmarkRunIncomplete(
+                    f"The target never drained before input ({idle.reason}). See {self.test_run_directory / 'metadata.yml'}.",
+                    self.metadata,
+                )
+            with monitoring.sample_load_backlog(idle):
+                try:
+                    self.execute()
+                finally:
+                    producer.finish()
+                acknowledged_at = TimeUtils.now()
+            start = self.metadata["start_timestamp"]
+            input_seconds = (self.metadata["end_timestamp"] - start).total_seconds()
+            self.metadata.update(
+                kafka_attempted=producer.attempted,
+                kafka_acknowledged=producer.acknowledged,
+                kafka_failed=producer.failed,
+                kafka_unconfirmed=producer.attempted
+                - producer.acknowledged
+                - producer.failed,
+                target_messages_not_offered=max(
+                    0, self.total_message_count - producer.attempted
+                ),
+                input_seconds=input_seconds,
+                offered_loglines_per_second=(
+                    producer.attempted / input_seconds if input_seconds > 0 else None
+                ),
+                input_acknowledged_at=acknowledged_at,
+            )
+            inputs = workload.input_ledger()
+            observation = monitoring.wait_for_outcomes(
+                start,
+                workload.input_prefix,
+                producer.acknowledged,
+                idle.kafka,
+                inputs=inputs,
+            )
+            self._save_observation(observation)
+            self._write_metadata_to_file()
+            self.metadata.update(
+                monitoring.export(
+                    self.test_run_directory / "data",
+                    start,
+                    observation.until,
+                    workload.input_prefix,
+                    inputs,
+                    self.metadata["parameters"],
+                )
+            )
+            self.metadata.update(
+                monitoring.export_backlog(
+                    self.test_run_directory / "data",
+                    start,
+                    self.metadata["end_timestamp"],
+                    observation.until,
+                    self.metadata["parameters"],
+                )
+            )
 
-        test_identifier = str(
-            datetime.now().strftime("%Y%m%d_%H%M%S")
-            + "_"
-            + self.metadata["test_name"].lower().replace(" ", "_")
+        complete = (
+            observation.settled
+            and self.metadata["received"]
+            == self.metadata["terminal"]
+            == producer.acknowledged
+            and producer.acknowledged == producer.attempted
+            and self.metadata["other_logserver_rows_in_window"] == 0
+            and self.metadata["ambiguous_matches"] == 0
+            and self.metadata["clock_order_errors"] == 0
         )
-        self.test_run_directory = Path(
-            f"{BASE_DIR}/benchmark_results/{test_identifier}"
+        self.metadata["complete"] = complete
+        last_terminal = self.metadata["time_to_last_terminal_seconds"]
+        self.metadata["drain_seconds"] = (
+            max(0, last_terminal - (acknowledged_at - start).total_seconds())
+            if last_terminal is not None
+            else None
         )
-
-        self.__extract_all_data_from_clickhouse(test_identifier)
-        LOGGER.info(
-            f"{self.metadata['test_name']}: Database entries extracted under {test_identifier}"
+        self.metadata["verified_drain_seconds"] = (
+            max(0, (observation.verified_at - acknowledged_at).total_seconds())
+            if observation.verified_at
+            else None
         )
-
-        self.__cleanup_clickhouse_database()
-        LOGGER.info(
-            f"{self.metadata['test_name']} Cleanup: After-test database cleanup finished"
-        )
-
         self._write_metadata_to_file()
         self._generate_plots(test_identifier)
         self._generate_report(test_identifier)
+        LOGGER.info("Results written to %s", self.test_run_directory)
+        if not complete:
+            source = (
+                "Kafka" if self.metadata["outcome_source"] == "kafka" else "ClickHouse"
+            )
+            raise BenchmarkRunIncomplete(
+                f"Run incomplete ({observation.reason}): {producer.acknowledged}/{producer.attempted} acknowledged, "
+                f"{self.metadata['received']} receipts and {self.metadata['terminal']} terminal outcomes in {source}, "
+                f"{self.metadata['ambiguous_matches']} ambiguous, "
+                f"{self.metadata['other_logserver_rows_in_window']} unrelated, {self.metadata['clock_order_errors']} clock-order errors. "
+                f"See {self.test_run_directory / 'metadata.yml'}.",
+                self.metadata,
+            )
+        return self.metadata
+
+    def _save_observation(self, observation, prefix=""):
+        self.metadata.update(
+            {
+                f"{prefix}observed_through": observation.until,
+                f"{prefix}telemetry_settled": observation.settled,
+                f"{prefix}drain_end_reason": observation.reason,
+                f"{prefix}verified_drained_at": observation.verified_at,
+                f"{prefix}kafka_raw_lag": (
+                    observation.kafka.raw_lag if observation.kafka else None
+                ),
+                f"{prefix}kafka_pending_topics": (
+                    list(observation.kafka.pending_topics)
+                    if observation.kafka
+                    else None
+                ),
+                f"{prefix}kafka_unknown_lag_topics": (
+                    list(observation.kafka.unknown_lag_topics)
+                    if observation.kafka
+                    else None
+                ),
+                f"{prefix}kafka_expired_offsets": (
+                    [list(entry) for entry in observation.kafka.expired_offsets]
+                    if observation.kafka
+                    else None
+                ),
+                f"{prefix}kafka_monitoring_topics_without_commits": (
+                    list(observation.kafka.monitoring_topics_without_commits)
+                    if observation.kafka
+                    else None
+                ),
+                "complete": False,
+            }
+        )
+        if observation.kafka is not None and observation.kafka.legacy_evidence_ranges:
+            self.metadata[f"{prefix}legacy_kafka_offset_ranges"] = [
+                list(entry) for entry in observation.kafka.legacy_evidence_ranges
+            ]
 
     @abstractmethod
     def _execute_core(self):
@@ -171,6 +317,9 @@ class BaseTest:
             test_identifier=test_identifier,
         ).plot()
 
+        if "kafka_stage_backlog" in self.metadata:
+            PipelineBacklogPlotGenerator(test_identifier).plot()
+
     def _generate_report(self, test_identifier: str, output_filename: str = "report"):
         """
         Generates the report from the generated result graphs.
@@ -184,27 +333,17 @@ class BaseTest:
             metadata_configuration=self.__get_metadata_configuration()
         )
 
-        # prepare directory paths
-        relative_input_graph_directory = self.test_run_directory / "graphs"
-        relative_output_directory_path = self.test_run_directory
-
-        # prepare file paths
-        relative_input_graph_filename = (
-            relative_input_graph_directory
-            / LATENCIES_COMPARISON_FILENAME  # latency_comparison.png
-        )
-
         # add elements to report pdf
         generator.setup_first_page_layout(
             test_identifier=test_identifier,
-            benchmark_test_date=datetime.date(
-                self.metadata["end_timestamp"]
-            ),
+            benchmark_test_date=datetime.date(self.metadata["end_timestamp"]),
         )
+        if "kafka_stage_backlog" in self.metadata:
+            generator.add_backlog_page(self.test_run_directory, self.metadata)
 
         # generate and save report
         generator.save_file(
-            relative_output_directory_path=relative_output_directory_path,
+            relative_output_directory_path=self.test_run_directory,
             output_filename=output_filename,
         )
 
@@ -238,7 +377,7 @@ class BaseTest:
                 progressbar.Timer(),
                 ", ",
                 custom_fields.get("interval"),  # number of current interval
-                "Sent: ",
+                "Offered: ",
                 custom_fields["message_count"],  # number of sent messages
                 f"/{self.total_message_count}",  # total number of messages to be sent
             ],
@@ -265,249 +404,106 @@ class BaseTest:
         raise NotImplementedError
 
     @staticmethod
-    def __cleanup_clickhouse_database():
-        """Clears the entire ClickHouse database by emptying all benchmark-related tables."""
-        clickhouse_tables = [
-            "alerts",
-            "batch_timestamps",
-            "dns_loglines",
-            "failed_dns_loglines",
-            "fill_levels",
-            "logline_timestamps",
-            "logline_to_batches",
-            "server_logs",
-            "server_logs_timestamps",
-            "suspicious_batch_timestamps",
-            "suspicious_batches_to_batch",
-        ]
-
-        for table in clickhouse_tables:
-            subprocess.run(
-                [
-                    "docker",
-                    "exec",
-                    CLICKHOUSE_CONTAINER_NAME,
-                    "clickhouse-client",
-                    "--query",
-                    f"TRUNCATE TABLE {table};",
-                ]
-            ).check_returncode()
-
-    @staticmethod
-    def __check_if_all_data_is_processed(
-        sleep_time_in_seconds: int = 30, number_of_retries: int = 1000
-    ):
-        """
-        Blocks until all data currently handled by the pipeline is processed, i.e. there have been no new database
-        entries in the last 3 minutes.
-
-        Args:
-            sleep_time_in_seconds (int): Time to sleep between checks in seconds; default: 30
-            number_of_retries (int): Number of total checks, upper bound to prevent infinite loop; default: 1000
-        """
-        sql_file = (
-            BASE_DIR
-            / "resources"
-            / "sql"
-            / "entering_processed"
-            / "activity_last_three_minutes.sql"
-        )
-        with open(sql_file) as file:
-            sql_query = file.read()
-
-        LOGGER.info(
-            "Wait until all data has been processed. This might take a while..."
-        )
-
-        for i in range(number_of_retries):
-            number_of_entries = subprocess.check_output(
-                [
-                    "docker",
-                    "exec",
-                    CLICKHOUSE_CONTAINER_NAME,
-                    "clickhouse-client",
-                    "--query",
-                    sql_query,
-                ]
-            )
-
-            LOGGER.debug(f"Check #{i}, currently: {int(number_of_entries)} entries")
-
-            if int(number_of_entries) == 0:
-                return
-
-            time.sleep(sleep_time_in_seconds)
-
-        raise RuntimeError("Maximum number of retries exceeded.")
-
-    def __extract_all_data_from_clickhouse(self, file_identifier: str):
-        """
-        Extracts every benchmark-related table and more specific queries from ClickHouse and stores the data as
-        .csv files under the benchmark_results directory.
-
-        Args:
-            file_identifier (str): Identifying name of this specific test execution, e.g. 20250709_202118_burst
-        """
-        self.__validate_filename(file_identifier)  # e.g. 20250709_202118_burst
-
-        sql_directory_path = BASE_DIR / "resources" / "sql"
-        subdirectory_names = [
-            "entering_processed",
-            "latencies",
-            "log_volumes",
-            "full_tables",
-        ]
-
-        for subdirectory in subdirectory_names:
-            sql_subdirectory_path = sql_directory_path / subdirectory
-
-            for sql_file in sql_subdirectory_path.glob("*.sql"):
-                filename = sql_file.stem
-                output_filename = (
-                    BASE_DIR
-                    / "benchmark_results"
-                    / str(file_identifier)
-                    / "data"
-                    / subdirectory
-                    / f"{filename}.csv"
-                )
-
-                with open(sql_file) as file:
-                    sql_query = file.read()
-
-                query_output = subprocess.check_output(
-                    [
-                        "docker",
-                        "exec",
-                        "-i",
-                        CLICKHOUSE_CONTAINER_NAME,
-                        "clickhouse-client",
-                        "--query",
-                        sql_query,
-                    ]
-                )
-
-                output_filename.parent.mkdir(parents=True, exist_ok=True)
-                with open(output_filename, mode="wb") as file:
-                    file.write(query_output)
-
-    @staticmethod
     def __validate_filename(name: str):
-        if not bool(re.match(r"^[a-zA-Z0-9_-]", name)):
-            raise ValueError(
-                "Invalid file name. Allowed characters are letters, numbers, '.', '_', and '-'."
-            )
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            raise ValueError(f"Invalid benchmark name: {name!r}")
 
 
 class BenchmarkDatasetGenerator:
-    """Generates log lines and datasets."""
+    """Generate one seeded DNS workload and serialize it for the selected engine."""
 
-    def __init__(self, data_base_path: str = "./data"):
-        datasets = DatasetLoader(base_path=data_base_path, max_rows=10000)
+    def __init__(self):
+        self.profile = load_profile()
+        workload = setup_config()["workload"]
+        self.dataset_path = (BASE_DIR / workload["dataset_path"]).resolve()
+        self.seed = int(workload["seed"])
+        self.random = random.Random(self.seed)
+        self.run_id = uuid4().hex
+        self.input_prefix = f"benchmark-{self.run_id}-"
+        self.last_wire_timestamp = None
+        self.inputs = []
+        domains = cast_dgta(self.dataset_path, 10000)["query"].sort().to_list()
+        sample = self.random.sample(domains, min(2000, len(domains)))
+        self.domains = [domain for domain in sample if DNS_DOMAIN.fullmatch(domain)][
+            :1000
+        ]
+        if not self.domains:
+            raise ValueError(f"No usable DNS domains found in {self.dataset_path}")
 
-        dataset = Dataset(
-            name="test_name",
-            data_path="",
-            data=pl.concat(
-                [
-                    datasets.dgta_dataset.data,
-                    # datasets.cic_dataset.data,
-                    # datasets.bambenek_dataset.data,
-                    # datasets.dga_dataset.data,
-                    # datasets.dgarchive_dataset.data,
-                ]
-            ),
-            max_rows=1000,
-        )
-
-        self.domains = dataset.data
+    @property
+    def dataset_sha256(self) -> str:
+        with self.dataset_path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
 
     def generate_random_logline(
-        self, statuses: list[str] = None, record_types: list[str] = None
-    ):
-        """Generates a pseudo-random DNS log line.
-
-        Args:
-            statuses (list[str], optional): List of possible status codes.
-                                            Default: ["NOERROR", "NXDOMAIN"].
-            record_types (list[str], optional): List of possible DNS record types.
-                                                Default: 6*AAAA, 10*A, PR, CNAME.
-
-        Returns:
-            str: A single log line string matching the simplified common log format.
-        """
-        if record_types is None:
-            record_types = 6 * ["AAAA"] + 10 * ["A"] + ["PR", "CNAME"]
-
-        if statuses is None:
-            statuses = ["NOERROR", "NXDOMAIN"]
-
-        # choose timestamp
-        timestamp = (datetime.now() + timedelta(0, 0, random.randint(0, 900))).strftime(
-            "%Y-%m-%dT%H:%M:%S.%f"
-        )[:-3] + "Z"
-
-        # choose status code
-        status = random.choice(statuses)
-
-        # choose client IP address
-        number_of_subnets = 50
-        client_ip = (
-            f"192.168.{random.randint(0, number_of_subnets)}.{random.randint(1, 255)}"
-        )
-
-        # choose server IP address
-        server_ip = f"10.10.0.{random.randint(1, 100)}"
-
-        # choose random domain (can be malicious or benign)
+        self,
+        statuses: list[str] | None = None,
+        record_types: list[str] | None = None,
+    ) -> str:
+        randomizer = self.random
+        status = randomizer.choice(statuses or ("NOERROR", "NXDOMAIN"))
+        record_type = randomizer.choice(record_types or ("AAAA",) * 6 + ("A",) * 10)
+        response_ip = "2001:db8::1" if record_type == "AAAA" else "192.0.2.1"
+        src_ip = f"192.168.{randomizer.randint(0, 50)}.{randomizer.randint(1, 254)}"
+        src_port = randomizer.randint(1024, 65535)
         domain = self.get_random_domain()
-
-        # choose random record type
-        record_type = random.choice(record_types)
-
-        # choose random response IP address
-        def _get_random_ipv4():
-            max_ipv4 = ipaddress.IPv4Address._ALL_ONES  # 2 ** 32 - 1  # noqa
-            return ipaddress.IPv4Address._string_from_ip_int(  # noqa
-                random.randint(0, max_ipv4)
+        size = randomizer.randint(50, 255)
+        wire_time = TimeUtils.now()
+        sequence = len(self.inputs) + 1
+        if self.profile.legacy:
+            # Keep identical DNS events distinguishable without changing domains or IPs.
+            if (
+                self.last_wire_timestamp is not None
+                and wire_time <= self.last_wire_timestamp
+            ):
+                wire_time = self.last_wire_timestamp + timedelta(microseconds=1)
+            self.last_wire_timestamp = wire_time
+            response = (
+                response_ip
+                if status == "NOERROR"
+                else ("::" if record_type == "AAAA" else "0.0.0.0")
             )
-
-        def _get_random_ipv6():
-            max_ipv6 = ipaddress.IPv6Address._ALL_ONES  # 2 ** 128 - 1  # noqa
-            return ipaddress.IPv6Address._string_from_ip_int(  # noqa
-                random.randint(0, max_ipv6)
+            message = " ".join(
+                (
+                    wire_time.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    status,
+                    src_ip,
+                    "10.10.0.53",
+                    domain,
+                    record_type,
+                    response,
+                    f"{size}b",
+                )
             )
+            input_id = hashlib.sha256(message.encode()).hexdigest()
+        else:
+            input_id = f"{self.input_prefix}{sequence}"
+            message = json.dumps(
+                {
+                    "uid": input_id,
+                    "ts": wire_time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "src_ip": src_ip,
+                    "src_port": src_port,
+                    "dns_server_ip": "10.10.0.53",
+                    "dns_server_port": 53,
+                    "domain_name": domain,
+                    "record_type": record_type,
+                    "response_ip": [response_ip] if status == "NOERROR" else [],
+                    "status_code": status,
+                    "status_code_id": 0 if status == "NOERROR" else 3,
+                    "rejected": False,
+                    "size": size,
+                },
+                separators=(",", ":"),
+            )
+        self.inputs.append((input_id, sequence, TimeUtils.now()))
+        return message
 
-        ip_address_choices = [_get_random_ipv4(), _get_random_ipv6()]
-        response_ip_address = random.choice(ip_address_choices)
-
-        # choose random size
-        size = f"{random.randint(50, 255)}b"
-
-        return f"{timestamp} {status} {client_ip} {server_ip} {domain} {record_type} {response_ip_address} {size}"
+    def input_ledger(self) -> pd.DataFrame:
+        return pd.DataFrame(self.inputs, columns=["input_id", "sequence", "sent_at"])
 
     def get_random_domain(self) -> str:
-        """Selects a random domain from the loaded dataset.
-
-        Returns:
-            str: A domain query string.
-        """
-        random_domain = self.domains.sample(n=1)
-        return random_domain["query"].item()
+        return self.random.choice(self.domains)
 
     def generate_dataset(self, number_of_elements: int) -> list[str]:
-        """Generates a dataset of random log lines.
-
-        Args:
-            number_of_elements (int): Number of log lines to generate.
-
-        Returns:
-            list[str]: List of generated log line strings.
-        """
-        dataset = []
-
-        for _ in range(number_of_elements):
-            logline = self.generate_random_logline()
-            dataset.append(logline)
-
-        return dataset
+        return [self.generate_random_logline() for _ in range(number_of_elements)]

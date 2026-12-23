@@ -1,5 +1,6 @@
 import datetime
 import os.path
+from csv import DictReader
 from pathlib import Path
 
 import pymupdf
@@ -7,6 +8,7 @@ import pymupdf
 from src import BASE_DIR
 from src.base.logging_config import get_logger
 from src.base.utils import ReadWriteUtils
+from src.test_runner.backlog import STAGE_LABELS
 from src.test_runner.plotting.boxes import (
     MainTitleBox,
     SectionTitleBox,
@@ -19,6 +21,10 @@ from src.test_runner.plotting.boxes import (
 from src.test_runner.plotting.metadata_configuration import (
     MetadataConfiguration,
     RampUpMetadata,
+)
+from src.test_runner.plotting.metadata_information import (
+    DurationMetadataInformation,
+    SingleMetadataInformation,
 )
 from src.test_runner.plotting.plot_generator import (
     LatencyComparisonPlotGenerator,
@@ -127,7 +133,7 @@ class PDFOverviewGenerator:
                 height=self.row_heights["overview_page"][0] * usable_height,
                 top_padding=sum(self.row_heights["overview_page"][:0]) * usable_height,
             ).fill(
-                test_name="ramp-up",
+                test_name=metadata["test_name"],
                 test_date=benchmark_test_date,
                 generation_date=datetime.date.today(),
             )
@@ -143,6 +149,26 @@ class PDFOverviewGenerator:
             ).fill(text="Metadata and parameters")
         )
 
+        summary = self.metadata_configuration.get(metadata, test_identifier)
+        observed_through = metadata.get("observed_through")
+        if observed_through is not None and (1, 4) not in summary:
+            summary[(1, 4)] = DurationMetadataInformation(
+                title="Observation duration",
+                value=observed_through - metadata["start_timestamp"],
+            )
+        if "complete" in metadata:
+            summary[(1, 5)] = SingleMetadataInformation(
+                title="Run status",
+                value="Complete" if metadata["complete"] else "Incomplete",
+            )
+            summary[(2, 4)] = SingleMetadataInformation(
+                title="Kafka acknowledged",
+                value=f"{metadata['kafka_acknowledged']:,}",
+            )
+            summary[(2, 5)] = SingleMetadataInformation(
+                title="Terminal observed",
+                value=f"{metadata['terminal']:,}",
+            )
         self.boxes["overview_page"]["metadata_row"].append(
             SectionContentMetadataBox(
                 page=self.document[0],
@@ -150,7 +176,7 @@ class PDFOverviewGenerator:
                 width=usable_width,
                 height=self.row_heights["overview_page"][2] * usable_height,
                 top_padding=sum(self.row_heights["overview_page"][:2]) * usable_height,
-            ).fill(self.metadata_configuration.get(metadata, test_identifier))
+            ).fill(summary)
         )
 
         self.boxes["overview_page"]["main_graph_title_row"].append(
@@ -232,7 +258,7 @@ class PDFOverviewGenerator:
                 width=usable_width,
                 height=self.row_heights["overview_page"][9] * usable_height,
                 top_padding=sum(self.row_heights["overview_page"][:9]) * usable_height,
-            ).fill(text="Total number of incoming and completely processed loglines")
+            ).fill(text="Loglines received and reaching a first terminal outcome")
         )
 
         self.boxes["overview_page"]["second_detail_graphs_subtitles_row"].append(
@@ -263,6 +289,113 @@ class PDFOverviewGenerator:
                 top_padding=sum(self.row_heights["overview_page"][:11]) * usable_height,
                 left_padding=usable_width / 2,
             ).fill(file_path=input_file_paths["fourth_detail_graph"])
+        )
+
+    def add_backlog_page(self, directory: Path, metadata: dict):
+        page = self.document.new_page(width=self.page_width, height=self.page_height)
+        left, right = 50, self.page_width - 50
+        page.insert_text((left, 65), "Pipeline backlog", fontsize=18, fontname="hebo")
+        page.insert_image(
+            pymupdf.Rect(left, 78, right, 410),
+            filename=directory / "graphs/pipeline_backlog.png",
+        )
+
+        page.insert_text(
+            (left, 430), "Kafka offset lag by stage", fontsize=12, fontname="hebo"
+        )
+        columns = [
+            (left, "Stage", "stage"),
+            (182, "Start", "start"),
+            (248, "Peak", "peak"),
+            (315, "Send end", "send_end"),
+            (390, "Cutoff", "cutoff"),
+            (460, "Window growth", "measurement_growth"),
+        ]
+        y = 449
+        for x, label, _ in columns:
+            page.insert_text((x, y), label, fontsize=9, fontname="hebo")
+        for row in metadata["kafka_stage_backlog"]:
+            y += 14
+            for x, _, field in columns:
+                value = row[field]
+                text = (
+                    STAGE_LABELS.get(value, value)
+                    if field == "stage"
+                    else (
+                        f"{value:+,}"
+                        if field == "measurement_growth" and value is not None
+                        else f"{value:,}" if value is not None else "-"
+                    )
+                )
+                page.insert_text((x, y), text, fontsize=9)
+        y += 20
+        page.insert_text(
+            (left, y),
+            "Lag uses sampled offsets, which can include transaction markers.",
+            fontsize=9,
+        )
+        y += 14
+        page.insert_text(
+            (left, y),
+            "Window growth covers measurement for fixed-rate tests and sending for other tests.",
+            fontsize=9,
+        )
+        if metadata.get("kafka_monitoring_topics_without_commits"):
+            y += 14
+            page.insert_text(
+                (left, y),
+                "heiDGAF LogServer and Monitoring lag require committed offsets.",
+                fontsize=9,
+            )
+        if metadata.get("outcome_source") == "kafka":
+            y += 14
+            page.insert_text(
+                (left, y),
+                "Terminal outcomes come from Kafka. Stage telemetry comes from ClickHouse.",
+                fontsize=9,
+            )
+
+        y += 26
+        page.insert_text(
+            (left, y), "Open batches at cutoff", fontsize=12, fontname="hebo"
+        )
+        y += 17
+        if not metadata["open_batches_available"]:
+            page.insert_text((left, y), "Batch telemetry unavailable.", fontsize=9)
+            return
+        with (directory / "data/open_batches.csv").open() as file:
+            batches = sorted(
+                DictReader(file),
+                key=lambda row: float(row["oldest_age_seconds"]),
+                reverse=True,
+            )
+        if not batches:
+            page.insert_text(
+                (left, y),
+                "No unmatched inspector or detector batch starts recorded.",
+                fontsize=9,
+            )
+            return
+        page.insert_text(
+            (left, y),
+            "In flight, progress unknown. Oldest open batches shown below.",
+            fontsize=9,
+        )
+        for batch in batches[:4]:
+            y += 14
+            stage = STAGE_LABELS.get(batch["stage"].split(".", 1)[0], batch["stage"])
+            label = f"{stage} / {batch['instance']}" if batch["instance"] else stage
+            age = float(batch["oldest_age_seconds"])
+            page.insert_text(
+                (left, y),
+                f"{label[:60]}   {batch['open_batches']} open   oldest {age:.1f} s",
+                fontsize=9,
+            )
+        y += 16
+        page.insert_text(
+            (left, y),
+            "See the open-batch CSV for the full inspector and detector breakdown.",
+            fontsize=9,
         )
 
     def __prepare_overview_page(self):

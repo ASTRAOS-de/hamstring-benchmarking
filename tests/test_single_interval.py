@@ -54,9 +54,6 @@ class TestExecuteCore(unittest.TestCase):
         self.mock_logger = patcher.start()
         self.addCleanup(patcher.stop)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_successful(self):
         # Arrange
         test_full_length_in_minutes = 5 / 60  # 5 seconds
@@ -79,22 +76,15 @@ class TestExecuteCore(unittest.TestCase):
             }
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 
         with patch(
-            "src.test_runner.test_types.extended.datetime"
-        ) as mock_datetime, patch(
-            "src.test_runner.test_types.extended.time.sleep"
-        ) as mock_time_sleep, patch(
+            "src.test_runner.test_types.extended.scheduled_messages", return_value=[None, None]
+        ) as mock_schedule, patch(
             "src.test_runner.test_types.extended.SingleIntervalTest._get_time_elapsed"
         ) as mock_get_time_elapsed:
-            mock_datetime.now.side_effect = [
-                datetime.datetime(2025, 1, 1, 12, 0, 0, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 1, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 4, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 6, 0),
-            ]
             mock_get_time_elapsed.side_effect = [
                 datetime.timedelta(seconds=3),
                 datetime.timedelta(seconds=4.5),
@@ -108,8 +98,8 @@ class TestExecuteCore(unittest.TestCase):
         sut.kafka_producer.produce.assert_called_with("test_topic", ANY)
 
         expected_update_mapping_calls = [
-            call(current_message_count=0),
             call(current_message_count=1),
+            call(current_message_count=2),
         ]
         self.assertEqual(
             len(sut.custom_fields["message_count"].update_mapping.mock_calls), 2
@@ -124,12 +114,8 @@ class TestExecuteCore(unittest.TestCase):
         )  # two inside loop, one outside (to 100)
         sut.progress_bar.update.assert_has_calls(expected_progress_bar_update_calls)
 
-        self.assertEqual(len(mock_time_sleep.mock_calls), 2)
-        mock_time_sleep.assert_called_with(0.01)
+        mock_schedule.assert_called_once_with(100, 5)
 
-    @patch(
-        "src.test_runner.test_types.extended.PRODUCE_TO_TOPIC", "test_topic"
-    )
     def test_including_kafka_error(self):
         # Arrange
         test_full_length_in_minutes = 5 / 60  # 5 seconds
@@ -152,24 +138,17 @@ class TestExecuteCore(unittest.TestCase):
             }
             sut.kafka_producer = Mock()
             sut.dataset_generator = Mock()
+            sut.dataset_generator.profile.input_topic = "test_topic"
             sut.custom_fields = {"message_count": Mock()}
             sut.progress_bar = Mock()
 
             sut.kafka_producer.produce.side_effect = [Exception, None]
 
         with patch(
-            "src.test_runner.test_types.extended.datetime"
-        ) as mock_datetime, patch(
-            "src.test_runner.test_types.extended.time.sleep"
-        ) as mock_time_sleep, patch(
+            "src.test_runner.test_types.extended.scheduled_messages", return_value=[None, None]
+        ) as mock_schedule, patch(
             "src.test_runner.test_types.extended.SingleIntervalTest._get_time_elapsed"
         ) as mock_get_time_elapsed:
-            mock_datetime.now.side_effect = [
-                datetime.datetime(2025, 1, 1, 12, 0, 0, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 1, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 4, 0),
-                datetime.datetime(2025, 1, 1, 12, 0, 6, 0),
-            ]
             mock_get_time_elapsed.side_effect = [datetime.timedelta(seconds=4.5)]
 
             # Act
@@ -180,15 +159,14 @@ class TestExecuteCore(unittest.TestCase):
         sut.kafka_producer.produce.assert_called_with("test_topic", ANY)
 
         sut.custom_fields["message_count"].update_mapping.assert_called_once_with(
-            current_message_count=0
+            current_message_count=1
         )
 
         expected_progress_bar_update_calls = (call(90.0), call(100.0))
         self.assertEqual(len(sut.progress_bar.update.mock_calls), 2)
         sut.progress_bar.update.assert_has_calls(expected_progress_bar_update_calls)
 
-        self.assertEqual(len(mock_time_sleep.mock_calls), 2)
-        mock_time_sleep.assert_called_with(0.01)
+        mock_schedule.assert_called_once_with(100, 5)
 
 
 class TestGetTotalMessageCount(unittest.TestCase):

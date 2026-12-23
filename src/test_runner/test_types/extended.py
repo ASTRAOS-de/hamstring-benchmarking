@@ -1,15 +1,37 @@
+import math
 import time
 from abc import abstractmethod
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from src.base.logging_config import get_logger
 from src.test_runner.plotting.metadata_configuration import (
     MetadataConfiguration,
 )
-from src.test_runner.test_types import PRODUCE_TO_TOPIC
 from src.test_runner.test_types.base import BaseTest
 
 LOGGER = get_logger("test_runner.test_types")
+
+
+def scheduled_messages(rate: float, duration: float):
+    """Pace an interval against absolute deadlines, without adding send time to each delay."""
+    if not math.isfinite(rate) or not math.isfinite(duration) or rate <= 0 or duration <= 0:
+        raise ValueError("Benchmark rate and duration must be finite and positive")
+
+    start = time.monotonic()
+    end = start + duration
+    for index in range(round(rate * duration)):
+        now = time.monotonic()
+        if now >= end:
+            break
+        delay = start + index / rate - now
+        if delay > 0:
+            time.sleep(delay)
+        if time.monotonic() >= end:
+            break
+        yield
+    remaining = end - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
 
 
 class IntervalBasedTest(BaseTest):
@@ -86,17 +108,14 @@ class IntervalBasedTest(BaseTest):
         Returns:
             Index of the iteration after this interval
         """
-        start_of_interval_timestamp = datetime.now()
-
-        while datetime.now() - start_of_interval_timestamp < timedelta(
-            seconds=length_in_seconds
-        ):
+        for _ in scheduled_messages(messages_per_second, length_in_seconds):
             try:
                 self.kafka_producer.produce(
-                    PRODUCE_TO_TOPIC,
+                    self.dataset_generator.profile.input_topic,
                     self.dataset_generator.generate_random_logline(),
                 )
 
+                current_index += 1
                 self.custom_fields["message_count"].update_mapping(
                     current_message_count=current_index
                 )
@@ -107,11 +126,8 @@ class IntervalBasedTest(BaseTest):
                     )
                 )
 
-                current_index += 1
             except Exception as err:
                 LOGGER.error(f"{err=}")
-
-            time.sleep(1.0 / messages_per_second)
 
         LOGGER.debug(f"Finish interval with {messages_per_second} msg/s")
         return current_index
@@ -230,20 +246,18 @@ class SingleIntervalTest(BaseTest):
 
         Updates the progress bar accordingly.
         """
-        start_timestamp = datetime.now()
         messages_per_second = self.metadata["parameters"]["messages_per_second"]
         full_length_in_minutes = self.metadata["parameters"]["full_length_in_minutes"]
         current_index = 0
 
-        while datetime.now() - start_timestamp < timedelta(
-            minutes=full_length_in_minutes
-        ):
+        for _ in scheduled_messages(messages_per_second, full_length_in_minutes * 60):
             try:
                 self.kafka_producer.produce(
-                    PRODUCE_TO_TOPIC,
+                    self.dataset_generator.profile.input_topic,
                     self.dataset_generator.generate_random_logline(),
                 )
 
+                current_index += 1
                 self.custom_fields["message_count"].update_mapping(
                     current_message_count=current_index
                 )
@@ -256,11 +270,8 @@ class SingleIntervalTest(BaseTest):
                     )  # current time elapsed relative to full duration
                 )
 
-                current_index += 1
             except Exception as err:
                 LOGGER.error(f"{err=}")
-
-            time.sleep(1.0 / messages_per_second)
 
         self.progress_bar.update(100)
 

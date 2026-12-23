@@ -19,6 +19,7 @@ tests:
 
   maximum_throughput:
     length: 60  # seconds
+    data_rate: 10000  # target msg/s
 
   long_term:
     data_rate: 15  # msg/s
@@ -30,6 +31,50 @@ test_runs:
   - burst
   - long_term
 
+comparison:
+  rates: [5, 10, 20]  # loglines/s
+  repetitions: 3
+  warmup_seconds: 30
+  measurement_seconds: 120
+  min_offered_fraction: 0.99
+  max_backlog_growth: 10  # additional inputs awaiting a first outcome across the measurement window
+  p95_slo_seconds: null  # set this to enforce a latency objective
+  burst:
+    normal_rate: {data_rate: 10, interval_length: 60}
+    burst_rate: {data_rate: 50, interval_length: 2}
+    number_of_repetitions: 3
+
+profiles:
+  hamstring-current:
+    input_topic: hamstring_input-dns
+    consumer_topics:
+      log_storage: []  # the selected input_topic
+      # Match the default DGA route. Add topic names here when enabling another route.
+      log_collection: [pipeline-logserver_to_collector-dga_collector]
+      log_filtering: [pipeline-batch_sender_to_prefilter-dga_filter]
+      data_inspection: [pipeline-prefilter_to_inspector-dga_inspector]
+      data_analysis: [pipeline-inspector_to_detector-RF-dga_detector]
+      data_alerting: ["pipeline-detector_to_alerter-*"]
+      monitoring_agent:
+        [clickhouse_server_logs, clickhouse_server_logs_timestamps, clickhouse_server_log_to_logline,
+         clickhouse_server_log_terminal_events, clickhouse_loglines, clickhouse_failed_loglines,
+         clickhouse_logline_timestamps, clickhouse_logline_to_batches, clickhouse_batch_timestamps,
+         clickhouse_batch_tree, clickhouse_suspicious_batch_timestamps, clickhouse_suspicious_batches_to_batch,
+         clickhouse_alerts, clickhouse_fill_levels]
+  heidgaf-v1:
+    input_topic: pipeline-logserver_in
+    consumer_topics:
+      log_storage: []
+      log_collection: [pipeline-logserver_to_collector]
+      log_filtering: [pipeline-batch_sender_to_prefilter]
+      data_inspection: [pipeline-prefilter_to_inspector]
+      data_analysis: [pipeline-inspector_to_detector]
+      monitoring_agent:
+        [clickhouse_server_logs, clickhouse_server_logs_timestamps, clickhouse_dns_loglines,
+         clickhouse_failed_dns_loglines, clickhouse_logline_timestamps, clickhouse_logline_to_batches,
+         clickhouse_batch_timestamps, clickhouse_suspicious_batch_timestamps, clickhouse_suspicious_batches_to_batch,
+         clickhouse_alerts, clickhouse_fill_levels]
+
 environment:
   kafka_brokers:
     - hostname: 127.0.0.1
@@ -38,12 +83,20 @@ environment:
       port: 8098
     - hostname: 127.0.0.1
       port: 8099
-  kafka_topics:
-    pipeline:
-      logserver_in: "pipeline-logserver_in"
   monitoring:
     clickhouse_server:
-      hostname: clickhouse-server
+      hostname: 127.0.0.1
+      http_port: 8123
+      database: default
+    poll_seconds: 5
+    kafka_tail_probe_seconds: 2
+    quiet_seconds: 40  # longer than the default 30s collector batch timeout
+    no_progress_seconds: 180
+    drain_timeout_seconds: 3600  # 1 hour even when queues are making progress
+
+workload:
+  dataset_path: ../hamstring/data/dgta/dgta-benchmark.parquet
+  seed: 1
 
 logging:
   base:
@@ -62,3 +115,5 @@ remote_execution:
   enabled: false
   host: "benchmark-vm" # Example: user@192.168.1.100
   key_path: "~/.ssh/id_ed25519"
+  repo_path: /opt/hamstring-benchmarking
+  python: .venv/bin/python

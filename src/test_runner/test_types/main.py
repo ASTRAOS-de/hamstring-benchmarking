@@ -50,6 +50,9 @@ class BurstTest(IntervalBasedTest):
             interval_lengths_in_seconds=interval_lengths_in_seconds,
             messages_per_second_in_intervals=messages_per_second_in_intervals,
         )
+        self.metadata["parameters"]["burst_intervals"] = list(
+            range(1, len(interval_lengths_in_seconds), 2)
+        )
 
     def _BaseTest__get_metadata_configuration(self) -> MetadataConfiguration:
         return BurstMetadata()
@@ -97,6 +100,28 @@ class MaximumThroughputTest(SingleIntervalTest):
             name="Maximum Throughput",
             full_length_in_minutes=full_length_in_seconds / 60,
             messages_per_second=messages_per_second,
+        )
+
+    def _BaseTest__get_metadata_configuration(self) -> MetadataConfiguration:
+        return MaximumThroughputMetadata()
+
+
+class FixedRateTest(SingleIntervalTest):
+    """Keep the rate constant through warmup and the measurement window."""
+
+    def __init__(
+        self, data_rate: float, warmup_seconds: float, measurement_seconds: float
+    ):
+        if warmup_seconds < 0 or measurement_seconds <= 0:
+            raise ValueError(
+                "Fixed-rate warmup must be nonnegative and measurement must be positive"
+            )
+        super().__init__(
+            "Fixed Rate", (warmup_seconds + measurement_seconds) / 60, data_rate
+        )
+        self.metadata["parameters"].update(
+            warmup_seconds=warmup_seconds,
+            measurement_seconds=measurement_seconds,
         )
 
     def _BaseTest__get_metadata_configuration(self) -> MetadataConfiguration:

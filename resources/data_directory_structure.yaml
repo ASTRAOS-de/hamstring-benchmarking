@@ -1,3 +1,9 @@
+pipeline_backlog:
+  output_filename: "pipeline_backlog.png"
+  files:
+    "Lag": "kafka_stage_backlog.csv"
+    "Outcomes": "outcomes.csv"
+
 latency_comparison:
   output_filename: "latency_comparison.png"
   files:
@@ -17,6 +23,7 @@ latencies_boxplot:
     "Inspector": "latencies/inspector.csv"
     "Log Server": "latencies/logserver.csv"
     "Prefilter": "latencies/prefilter.csv"
+    "Send to First Terminal": "latencies/send_to_first_terminal.csv"
 
 fill_levels_comparison:
   output_filename: "fill_levels_comparison.png"
