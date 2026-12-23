@@ -79,6 +79,7 @@ class CurrentHamstringTest(TestCase):
     @patch("src.test_runner.monitoring.time")
     def test_terminal_telemetry_must_settle_after_late_branch_event(self, clock):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
         monitor.backlog_samples = []
         monitor.poll_seconds = 1
         monitor.quiet_seconds = 2
@@ -105,6 +106,7 @@ class CurrentHamstringTest(TestCase):
     @patch("src.test_runner.monitoring.time")
     def test_all_terminal_outcomes_cannot_hide_pending_kafka_work(self, clock):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
         monitor.backlog_samples = []
         monitor.poll_seconds = 1
         monitor.quiet_seconds = 2
@@ -167,6 +169,7 @@ class CurrentHamstringTest(TestCase):
     @patch("src.test_runner.monitoring.time")
     def test_active_kafka_progress_resets_no_progress_deadline(self, clock):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
         monitor.poll_seconds = 1
         monitor.quiet_seconds = 2
         monitor.timeout_seconds = 12
@@ -183,8 +186,34 @@ class CurrentHamstringTest(TestCase):
         self.assertEqual(observed.reason, "drained")
 
     @patch("src.test_runner.monitoring.time")
+    def test_legacy_monitoring_offset_growth_restarts_the_quiet_window(self, clock):
+        monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
+        monitor.poll_seconds = 1
+        monitor.quiet_seconds = 2
+        monitor.timeout_seconds = 12
+        monitor.idle_seconds = 3
+        monitor.outcomes_sql = "SELECT 1"
+        monitor.kafka = Mock()
+        topic = "clickhouse_fill_levels"
+        monitor.kafka.snapshot.side_effect = [
+            DrainSnapshot(
+                {topic: end},
+                (),
+                ((topic, 0, 0, end),),
+                unknown_lag_topics=(topic,),
+                monitoring_topics_without_commits=(topic,),
+            )
+            for end in (6, 7, 7, 7)
+        ]
+        clock.monotonic.side_effect = [0, 0, 1, 2, 3]
+        self.assertTrue(monitor.wait_for_idle().settled)
+        self.assertEqual(monitor.kafka.snapshot.call_count, 4)
+
+    @patch("src.test_runner.monitoring.time")
     def test_stalled_kafka_blocks_the_next_run(self, clock):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
         monitor.poll_seconds = 1
         monitor.quiet_seconds = 2
         monitor.timeout_seconds = 60
@@ -202,6 +231,7 @@ class CurrentHamstringTest(TestCase):
 
     def test_retention_overtaking_a_consumer_during_the_run_marks_it_incomplete(self):
         monitor = BenchmarkMonitoring.__new__(BenchmarkMonitoring)
+        monitor.legacy_kafka = None
         monitor.backlog_samples = []
         monitor.outcomes_sql = "SELECT 1"
         monitor.kafka = Mock()

@@ -11,7 +11,7 @@ from threading import Event, Thread
 import pandas as pd
 from clickhouse_connect import get_client
 from clickhouse_connect.driver.exceptions import ClickHouseError
-from confluent_kafka import KafkaException
+from confluent_kafka import KafkaError, KafkaException
 
 from src import BASE_DIR
 from src.base.kafka_drain import TAIL_SECONDS, DrainSnapshot, KafkaDrain
@@ -20,6 +20,7 @@ from src.base.logging_config import get_logger
 from src.base.setup_config import setup_config
 from src.base.utils import TimeUtils
 from src.test_runner.backlog import BacklogSample, export_stage_backlog
+from src.test_runner.legacy_kafka import LegacyEvidenceError, LegacyKafkaOutcomes
 
 LOGGER = get_logger("test_runner.monitoring")
 SQL_DIR = BASE_DIR / "resources" / "sql"
@@ -80,12 +81,9 @@ class BenchmarkMonitoring:
         self.profile = profile
         self.backlog_samples: list[BacklogSample] = []
         self.outcomes_sql = (
-            (
-                SQL_DIR
-                / ("heidgaf_outcomes.sql" if profile.legacy else "run_outcomes.sql")
-            )
-            .read_text()
-            .strip()
+            None
+            if profile.legacy
+            else (SQL_DIR / "run_outcomes.sql").read_text().strip()
         )
         self.stage_sql = (
             SQL_DIR
@@ -139,19 +137,32 @@ class BenchmarkMonitoring:
         except Exception:
             self.client.close()
             raise
+        try:
+            self.legacy_kafka = (
+                LegacyKafkaOutcomes(profile.input_topic) if profile.legacy else None
+            )
+        except Exception:
+            self.kafka.close()
+            self.client.close()
+            raise
 
     def close(self):
         try:
-            self.kafka.close()
+            if self.legacy_kafka is not None:
+                self.legacy_kafka.close()
         finally:
-            self.client.close()
+            try:
+                self.kafka.close()
+            finally:
+                self.client.close()
 
     def check_schema(self):
         """Check required columns and views before offering any traffic."""
         now = TimeUtils.now()
         params = dict(_timestamp_parameters(now, now), input_prefix="schema-check-")
         for sql in (self.outcomes_sql, self.stage_sql, self.fill_sql, self.buffer_sql):
-            self.client.query(f"SELECT * FROM ({sql}) LIMIT 0", parameters=params)
+            if sql is not None:
+                self.client.query(f"SELECT * FROM ({sql}) LIMIT 0", parameters=params)
 
     def wait_for_idle(self) -> Observation:
         """Verify isolation even for the first scenario or a standalone run."""
@@ -188,7 +199,14 @@ class BenchmarkMonitoring:
         input_prefix: str,
         acknowledged: int,
         baseline: DrainSnapshot | None = None,
+        inputs: pd.DataFrame | None = None,
     ) -> Observation:
+        if self.legacy_kafka is not None:
+            if baseline is None or inputs is None:
+                raise ValueError(
+                    "heiDGAF verification requires preflight offsets and an input ledger"
+                )
+            self.legacy_kafka.begin_run(baseline, inputs)
         if not acknowledged:
             until = TimeUtils.now()
             self.backlog_samples.append((until, "drain", None))
@@ -200,6 +218,7 @@ class BenchmarkMonitoring:
         cohort: tuple[datetime, str, int] | None,
         baseline: DrainSnapshot | None = None,
     ) -> Observation:
+        legacy = self.legacy_kafka
         count_sql = f"""SELECT count(), countIf(first_terminal_at IS NOT NULL),
             sum(terminal_event_count), max(last_terminal_at) FROM ({self.outcomes_sql})"""
         started = last_progress = time.monotonic()
@@ -214,17 +233,33 @@ class BenchmarkMonitoring:
         previous = None
         ready_since = None
         while True:
+            poll_started = time.monotonic() if legacy is not None else None
             until = TimeUtils.now()
             snapshot = None
+            stable_offsets = True
+            missing_legacy_receipts = False
             try:
                 snapshot = self.kafka.snapshot()
             except KafkaException as error:
                 LOGGER.warning("Kafka drain check unavailable: %s", error)
+                if (
+                    legacy is not None
+                    and error.args[0].code() == KafkaError.UNSTABLE_OFFSET_COMMIT
+                ):
+                    # Keep reading evidence while transactions settle. Require a stable check to finish.
+                    stable_offsets = False
+                    try:
+                        snapshot = self.kafka.snapshot(verify_tail=False)
+                    except KafkaException as sample_error:
+                        LOGGER.warning(
+                            "Kafka evidence offsets unavailable: %s", sample_error
+                        )
             if cohort is not None:
                 self.backlog_samples.append((until, "drain", snapshot))
             if (
                 cohort is not None
                 and snapshot is not None
+                and stable_offsets
                 and any(
                     count > previous_expired.get((topic, partition), 0)
                     for topic, partition, count in snapshot.expired_offsets
@@ -234,21 +269,53 @@ class BenchmarkMonitoring:
                     until, False, "kafka_offsets_expired_during_run", snapshot
                 )
             counts = None
-            ready = snapshot is not None and snapshot.drained
-            if cohort is not None:
+            ready = stable_offsets and snapshot is not None and snapshot.drained
+            if legacy is not None and snapshot is not None:
+                try:
+                    caught_up = legacy.read(snapshot, self.poll_seconds)
+                except LegacyEvidenceError as error:
+                    LOGGER.warning("Cannot verify heiDGAF Kafka evidence: %s", error)
+                    return Observation(
+                        until, False, "legacy_kafka_evidence_lost", snapshot
+                    )
+                except KafkaException as error:
+                    LOGGER.warning("heiDGAF Kafka evidence read unavailable: %s", error)
+                    caught_up = False
+                ready = ready and caught_up
+                if cohort is None:
+                    missing_legacy_receipts = caught_up and not legacy.preflight_ready()
+                    ready = ready and not missing_legacy_receipts
+                else:
+                    acknowledged = cohort[2]
+                    if caught_up:
+                        counts = legacy.counts()
+                    ready = ready and legacy.run_ready(acknowledged)
+            elif legacy is None and cohort is not None:
                 start, input_prefix, acknowledged = cohort
                 params = dict(
                     _timestamp_parameters(start, until), input_prefix=input_prefix
                 )
                 counts = self.client.query(count_sql, parameters=params).result_rows[0]
-                # Legacy counts cover the isolated time window. The final ledger join verifies identity.
                 ready = (
                     ready and counts[0] >= acknowledged and counts[1] >= acknowledged
                 )
             now = time.monotonic()
-            progress = (snapshot, counts)
+            cursor_progress = (
+                sum(legacy.positions.values()) if legacy is not None else None
+            )
+            progress = (snapshot, counts, cursor_progress)
             if progress != previous:
-                if previous is not None and counts != previous[1]:
+                if previous is not None and (
+                    counts != previous[1]
+                    or (
+                        snapshot is not None
+                        and (
+                            legacy is not None
+                            or snapshot.monitoring_topics_without_commits
+                        )
+                        and snapshot != previous[0]
+                    )
+                ):
                     ready_since = None
                 previous = progress
                 last_progress = now
@@ -274,8 +341,16 @@ class BenchmarkMonitoring:
             if now - started >= self.timeout_seconds:
                 return Observation(until, False, "drain_deadline", snapshot)
             if now - last_progress >= self.idle_seconds:
-                return Observation(until, False, "no_drain_progress", snapshot)
-            time.sleep(min(self.poll_seconds, self.timeout_seconds - (now - started)))
+                reason = (
+                    "legacy_input_receipts_missing"
+                    if missing_legacy_receipts and snapshot.drained
+                    else "no_drain_progress"
+                )
+                return Observation(until, False, reason, snapshot)
+            next_poll = min(self.poll_seconds, self.timeout_seconds - (now - started))
+            if legacy is not None:
+                next_poll = max(0, next_poll - (now - poll_started))
+            time.sleep(next_poll)
 
     def export_backlog(self, directory, start, send_end, until, parameters):
         stages = export_stage_backlog(
@@ -302,9 +377,18 @@ class BenchmarkMonitoring:
         scenario_parameters: dict | None = None,
     ) -> dict:
         params = _timestamp_parameters(start, until)
-        cohort = self.client.query_df(
-            self.outcomes_sql, parameters=dict(params, input_prefix=input_prefix)
-        )
+        if self.legacy_kafka is not None:
+            cohort, total_received = self.legacy_kafka.export()
+        else:
+            cohort = self.client.query_df(
+                self.outcomes_sql, parameters=dict(params, input_prefix=input_prefix)
+            )
+            total_received = self.client.query(
+                """SELECT uniqExact(message_id) FROM server_logs
+                WHERE timestamp_in >= fromUnixTimestamp64Micro({since_us:Int64})
+                  AND timestamp_in <= fromUnixTimestamp64Micro({until_us:Int64})""",
+                parameters=params,
+            ).result_rows[0][0]
         stages = pd.concat(
             [
                 self.client.query_df(self.stage_sql, parameters=params),
@@ -313,12 +397,6 @@ class BenchmarkMonitoring:
             ignore_index=True,
         )
         fill = self.client.query_df(self.fill_sql, parameters=params)
-        total_received = self.client.query(
-            """SELECT uniqExact(message_id) FROM server_logs
-            WHERE timestamp_in >= fromUnixTimestamp64Micro({since_us:Int64})
-              AND timestamp_in <= fromUnixTimestamp64Micro({until_us:Int64})""",
-            parameters=params,
-        ).result_rows[0][0]
         # The input ledger is the source of truth. Include every offered input, including those never seen in ClickHouse.
         outcomes = inputs.merge(
             cohort, on="input_id", how="left", validate="one_to_one"

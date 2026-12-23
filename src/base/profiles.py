@@ -7,6 +7,13 @@ from fnmatch import fnmatchcase
 from src.base.setup_config import setup_config
 
 PROFILE_NAMES = ("hamstring-current", "heidgaf-v1")
+LEGACY_RECEIPTS = "clickhouse_server_logs"
+LEGACY_PARSED = "clickhouse_dns_loglines"
+LEGACY_REJECTIONS = "clickhouse_failed_dns_loglines"
+LEGACY_TIMESTAMPS = "clickhouse_logline_timestamps"
+LEGACY_OUTCOME_TOPICS = frozenset(
+    (LEGACY_RECEIPTS, LEGACY_PARSED, LEGACY_REJECTIONS, LEGACY_TIMESTAMPS)
+)
 
 
 @dataclass(frozen=True)

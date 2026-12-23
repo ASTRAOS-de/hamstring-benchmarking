@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,7 +72,10 @@ class StageBacklogTest(TestCase):
             directory = Path(output)
             (stage,) = export_stage_backlog(
                 directory,
-                load_profile("hamstring-current"),
+                replace(
+                    load_profile("hamstring-current"),
+                    consumer_topics={"data_inspection": [dga, dns]},
+                ),
                 samples,
                 start,
                 start + timedelta(seconds=7),

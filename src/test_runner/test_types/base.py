@@ -126,6 +126,7 @@ class BaseTest:
             report_directory=str(self.test_run_directory),
             profile=workload.profile.name,
             target_label=os.getenv("BENCHMARK_TARGET_LABEL") or workload.profile.name,
+            outcome_source="kafka" if workload.profile.legacy else "clickhouse",
             kafka_topic=workload.profile.input_topic,
             dataset_path=str(workload.dataset_path),
             workload_seed=workload.seed,
@@ -169,11 +170,13 @@ class BaseTest:
                 ),
                 input_acknowledged_at=acknowledged_at,
             )
+            inputs = workload.input_ledger()
             observation = monitoring.wait_for_outcomes(
                 start,
                 workload.input_prefix,
                 producer.acknowledged,
                 idle.kafka,
+                inputs=inputs,
             )
             self._save_observation(observation)
             self._write_metadata_to_file()
@@ -183,7 +186,7 @@ class BaseTest:
                     start,
                     observation.until,
                     workload.input_prefix,
-                    workload.input_ledger(),
+                    inputs,
                     self.metadata["parameters"],
                 )
             )
@@ -224,9 +227,13 @@ class BaseTest:
         self._generate_report(test_identifier)
         LOGGER.info("Results written to %s", self.test_run_directory)
         if not complete:
+            source = (
+                "Kafka" if self.metadata["outcome_source"] == "kafka" else "ClickHouse"
+            )
             raise BenchmarkRunIncomplete(
                 f"Run incomplete ({observation.reason}): {producer.acknowledged}/{producer.attempted} acknowledged, "
-                f"{self.metadata['terminal']} terminal, {self.metadata['ambiguous_matches']} ambiguous, "
+                f"{self.metadata['received']} receipts and {self.metadata['terminal']} terminal outcomes in {source}, "
+                f"{self.metadata['ambiguous_matches']} ambiguous, "
                 f"{self.metadata['other_logserver_rows_in_window']} unrelated, {self.metadata['clock_order_errors']} clock-order errors. "
                 f"See {self.test_run_directory / 'metadata.yml'}.",
                 self.metadata,
@@ -248,14 +255,28 @@ class BaseTest:
                     if observation.kafka
                     else None
                 ),
+                f"{prefix}kafka_unknown_lag_topics": (
+                    list(observation.kafka.unknown_lag_topics)
+                    if observation.kafka
+                    else None
+                ),
                 f"{prefix}kafka_expired_offsets": (
                     [list(entry) for entry in observation.kafka.expired_offsets]
+                    if observation.kafka
+                    else None
+                ),
+                f"{prefix}kafka_monitoring_topics_without_commits": (
+                    list(observation.kafka.monitoring_topics_without_commits)
                     if observation.kafka
                     else None
                 ),
                 "complete": False,
             }
         )
+        if observation.kafka is not None and observation.kafka.legacy_evidence_ranges:
+            self.metadata[f"{prefix}legacy_kafka_offset_ranges"] = [
+                list(entry) for entry in observation.kafka.legacy_evidence_ranges
+            ]
 
     @abstractmethod
     def _execute_core(self):

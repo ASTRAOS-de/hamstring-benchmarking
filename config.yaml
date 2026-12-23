@@ -49,10 +49,11 @@ profiles:
     input_topic: hamstring_input-dns
     consumer_topics:
       log_storage: []  # the selected input_topic
-      log_collection: ["pipeline-logserver_to_collector-*"]
-      log_filtering: ["pipeline-batch_sender_to_prefilter-*"]
-      data_inspection: ["pipeline-prefilter_to_inspector-*"]
-      data_analysis: ["pipeline-inspector_to_detector-*", "pipeline-detector_to_detector-*"]
+      # Match the default DGA route. Add topic names here when enabling another route.
+      log_collection: [pipeline-logserver_to_collector-dga_collector]
+      log_filtering: [pipeline-batch_sender_to_prefilter-dga_filter]
+      data_inspection: [pipeline-prefilter_to_inspector-dga_inspector]
+      data_analysis: [pipeline-inspector_to_detector-RF-dga_detector]
       data_alerting: ["pipeline-detector_to_alerter-*"]
       monitoring_agent:
         [clickhouse_server_logs, clickhouse_server_logs_timestamps, clickhouse_server_log_to_logline,
@@ -91,7 +92,7 @@ environment:
     kafka_tail_probe_seconds: 2
     quiet_seconds: 40  # longer than the default 30s collector batch timeout
     no_progress_seconds: 180
-    drain_timeout_seconds: 1800  # outer deadline even when queues are making progress
+    drain_timeout_seconds: 3600  # 1 hour even when queues are making progress
 
 workload:
   dataset_path: ../hamstring/data/dgta/dgta-benchmark.parquet

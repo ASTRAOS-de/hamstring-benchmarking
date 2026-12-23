@@ -158,13 +158,16 @@ class PDFOverviewGenerator:
             )
         if "complete" in metadata:
             summary[(1, 5)] = SingleMetadataInformation(
-                title="Run status", value="Complete" if metadata["complete"] else "Incomplete",
+                title="Run status",
+                value="Complete" if metadata["complete"] else "Incomplete",
             )
             summary[(2, 4)] = SingleMetadataInformation(
-                title="Kafka acknowledged", value=f"{metadata['kafka_acknowledged']:,}",
+                title="Kafka acknowledged",
+                value=f"{metadata['kafka_acknowledged']:,}",
             )
             summary[(2, 5)] = SingleMetadataInformation(
-                title="Terminal observed", value=f"{metadata['terminal']:,}",
+                title="Terminal observed",
+                value=f"{metadata['terminal']:,}",
             )
         self.boxes["overview_page"]["metadata_row"].append(
             SectionContentMetadataBox(
@@ -337,6 +340,20 @@ class PDFOverviewGenerator:
             "Window growth covers measurement for fixed-rate tests and sending for other tests.",
             fontsize=9,
         )
+        if metadata.get("kafka_monitoring_topics_without_commits"):
+            y += 14
+            page.insert_text(
+                (left, y),
+                "heiDGAF LogServer and Monitoring lag require committed offsets.",
+                fontsize=9,
+            )
+        if metadata.get("outcome_source") == "kafka":
+            y += 14
+            page.insert_text(
+                (left, y),
+                "Terminal outcomes come from Kafka. Stage telemetry comes from ClickHouse.",
+                fontsize=9,
+            )
 
         y += 26
         page.insert_text(

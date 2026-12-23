@@ -15,7 +15,7 @@ from confluent_kafka import (
 from confluent_kafka.admin import AdminClient, OffsetSpec
 
 from src.base.kafka_handler import kafka_bootstrap_servers
-from src.base.profiles import BenchmarkProfile
+from src.base.profiles import LEGACY_OUTCOME_TOPICS, BenchmarkProfile
 
 REQUEST_SECONDS = 10
 TAIL_SECONDS = 2
@@ -28,6 +28,8 @@ class DrainSnapshot:
     offsets: tuple[tuple[str, int, int, int], ...]
     expired_offsets: tuple[tuple[str, int, int], ...] = ()
     unknown_lag_topics: tuple[str, ...] = ()
+    monitoring_topics_without_commits: tuple[str, ...] = ()
+    legacy_evidence_ranges: tuple[tuple[str, int, int, int], ...] = ()
 
     @property
     def drained(self) -> bool:
@@ -105,7 +107,11 @@ class KafkaDrain:
         return owners
 
     def _committed_offsets(
-        self, owners: dict[tuple[str, int], str], timeout: float
+        self,
+        owners: dict[tuple[str, int], str],
+        timeout: float,
+        *,
+        require_stable: bool,
     ) -> dict[tuple[str, int], int]:
         assignments = {}
         for (topic, partition), group in owners.items():
@@ -113,7 +119,7 @@ class KafkaDrain:
         futures = {
             group: self.admin.list_consumer_group_offsets(
                 [ConsumerGroupTopicPartitions(group, partitions)],
-                require_stable=True,
+                require_stable=require_stable,
                 request_timeout=timeout,
             )[group]
             for group, partitions in assignments.items()
@@ -148,7 +154,8 @@ class KafkaDrain:
         if not partitions:
             return DrainSnapshot({}, tuple(sorted(pending)), ())
         owners = self._active_owners(expected, timeout)
-        committed = self._committed_offsets(owners, timeout)
+        # During load, use the last committed offsets even when a newer commit is in flight.
+        committed = self._committed_offsets(owners, timeout, require_stable=verify_tail)
         latest = self.admin.list_offsets(
             {part: OffsetSpec.latest() for part in partitions},
             request_timeout=timeout,
@@ -163,6 +170,8 @@ class KafkaDrain:
         position = []
         expired = []
         unknown = set()
+        monitoring_without_commits = set()
+        legacy_evidence = []
         for part, future in latest.items():
             topic, number = part.topic, part.partition
             end = future.result().offset
@@ -179,12 +188,29 @@ class KafkaDrain:
                 end > floor and (key not in committed or 0 <= offset < floor)
             ):
                 unknown.add(topic)
+            legacy_monitoring = (
+                self.profile.legacy and expected[topic] == "monitoring_agent"
+            )
+            legacy_input = self.profile.legacy and topic == self.profile.input_topic
+            if self.profile.legacy and (legacy_input or topic in LEGACY_OUTCOME_TOPICS):
+                legacy_evidence.append((topic, number, floor, end))
+            if legacy_input and offset < 0:
+                unknown.add(topic)
             if key not in owners:
-                if end > start or topic == self.profile.input_topic:
+                if (
+                    end > start
+                    or topic == self.profile.input_topic
+                    or legacy_monitoring
+                ):
                     pending.add(topic)
+            elif legacy_monitoring and offset < 0:
+                # heiDGAF's monitoring consumer does not commit offsets.
+                monitoring_without_commits.add(topic)
+                unknown.add(topic)
             elif start > end:
                 pending.add(topic)
-            elif end > start:
+            # The runner verifies uncommitted legacy intake against Kafka receipts.
+            elif end > start and not (legacy_input and offset < 0):
                 targets[key] = (start, end)
         if verify_tail and targets:
             stable = self.admin.list_offsets(
@@ -207,6 +233,8 @@ class KafkaDrain:
             tuple(sorted(position)),
             tuple(sorted(expired)),
             tuple(sorted(unknown)),
+            tuple(sorted(monitoring_without_commits)),
+            tuple(sorted(legacy_evidence)),
         )
 
     def _unread_topics(
